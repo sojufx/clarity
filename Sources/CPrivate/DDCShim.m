@@ -181,12 +181,21 @@ static NSUInteger MDCommonPath(NSString *a, NSString *b) {
     if (elapsed < 40000) usleep((useconds_t)(40000 - elapsed));
     _lastOperation = mach_absolute_time();
 }
+// Some DCP/monitor routes acknowledge the first write without delivering the
+// request (observed with HP Z24n G3). Repeat these idempotent MCCS packets;
+// pacing applies to every physical I2C operation, including the repeat.
+- (BOOL)writePacket:(uint8_t *)packet length:(uint32_t)length {
+    for (int copy = 0; copy < 2; copy++) {
+        [self pace];
+        if (avWrite(_service, 0x37, 0x51, packet, length) != kIOReturnSuccess) return NO;
+    }
+    return YES;
+}
 - (BOOL)getVCP:(uint8_t)code current:(uint16_t *)current maximum:(uint16_t *)maximum {
     for (int attempt = 0; attempt < 3; attempt++) {
         // IOAV supplies the destination 0x6e and source 0x51; include both in checksum.
         uint8_t request[] = {0x82, 0x01, code, (uint8_t)(0x6e ^ 0x51 ^ 0x82 ^ 0x01 ^ code)};
-        [self pace];
-        if (avWrite(_service, 0x37, 0x51, request, sizeof(request)) != kIOReturnSuccess) continue;
+        if (![self writePacket:request length:sizeof(request)]) continue;
         [self pace];
         uint8_t reply[12] = {0};
         if (avRead(_service, 0x37, 0x51, reply, sizeof(reply)) != kIOReturnSuccess) continue;
@@ -206,8 +215,7 @@ static NSUInteger MDCommonPath(NSString *a, NSString *b) {
     packet[5] = 0x6e ^ 0x51;
     for (int i = 0; i < 5; i++) packet[5] ^= packet[i];
     for (int attempt = 0; attempt < 3; attempt++) {
-        [self pace];
-        if (avWrite(_service, 0x37, 0x51, packet, sizeof(packet)) == kIOReturnSuccess) return YES;
+        if ([self writePacket:packet length:sizeof(packet)]) return YES;
     }
     return NO;
 }

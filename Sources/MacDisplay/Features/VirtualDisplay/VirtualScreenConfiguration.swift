@@ -38,7 +38,7 @@ struct VirtualScreenConfiguration: Codable, Identifiable, Equatable {
         let maximumHeight = height / divisor
         let ratio = Double(width) / Double(height)
         var sizes = [(maximumWidth, maximumHeight)]
-        for candidate in [3200, 3008, 2880, 2560, 2304, 2048, 1920, 1728, 1600, 1440, 1280, 1024, 960, 800] where candidate < maximumWidth {
+        for candidate in [3200, 3008, 2880, 2560, 2304, 2048, 1920, 1728, 1680, 1600, 1440, 1280, 1024, 960, 800] where candidate < maximumWidth {
             let h = Int((Double(candidate) / ratio / 2).rounded()) * 2
             if h >= 400 && h <= maximumHeight { sizes.append((candidate, h)) }
         }

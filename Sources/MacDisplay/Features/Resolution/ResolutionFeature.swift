@@ -14,6 +14,7 @@ private struct ResolutionMode: Identifiable {
     let native: Bool
     let usable: Bool
     let publicMode: CGDisplayMode?
+    var verified = false
     var privateIndex: Int32?
     var hiDPI: Bool { pixelWidth > width || pixelHeight > height }
     var id: String { "\(width)x\(height)-\(pixelWidth)x\(pixelHeight)-\(Int((refresh * 100).rounded()))" }
@@ -31,7 +32,21 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
     @Published fileprivate var showLow = UserDefaults.standard.bool(forKey: "resolution.showLow") {
         didSet { UserDefaults.standard.set(showLow, forKey: "resolution.showLow") }
     }
+    @Published fileprivate var showUnsafe = UserDefaults.standard.bool(forKey: "resolution.showUnsafe") {
+        didSet { UserDefaults.standard.set(showUnsafe, forKey: "resolution.showUnsafe") }
+    }
     @Published fileprivate var message: String?
+    private struct Recovery: Codable {
+        let modeID: String
+        let x: Int32
+        let y: Int32
+    }
+    private var recoveries: [String: Recovery] = [:]
+    private var restoring = Set<String>()
+    private var failedModes: [String: [String]] = [:]
+    private var pendingDisplayKey: String?
+    private var pendingModeID: String?
+    private let log = Log.make("resolution")
     fileprivate weak var context: AppContext?
     private var subscription: AnyCancellable?
     private var panel: NSPanel?
@@ -46,6 +61,9 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
         self.context = context
         running = true
         favorites = UserDefaults.standard.dictionary(forKey: "resolution.favorites") as? [String: [String]] ?? [:]
+        failedModes = UserDefaults.standard.dictionary(forKey: "resolution.failedModes") as? [String: [String]] ?? [:]
+        if let data = UserDefaults.standard.data(forKey: "resolution.recoveries"),
+           let saved = try? JSONDecoder().decode([String: Recovery].self, from: data) { recoveries = saved }
         refresh()
         subscription = context.displays.didReconfigure.sink { [weak self] in self?.refresh() }
         sleepObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
@@ -71,10 +89,24 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
         for display in context.displays.displays where CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay {
             var unique: [String: ResolutionMode] = [:]
             let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
-            for mode in (CGDisplayCopyAllDisplayModes(display.id, options) as? [CGDisplayMode] ?? []) {
-                let item = ResolutionMode(width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth,
+            let publicModes = CGDisplayCopyAllDisplayModes(display.id, options) as? [CGDisplayMode] ?? []
+            let native = publicModes.filter { $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 }
+            for mode in publicModes {
+                let external = !display.isBuiltin && !display.isVirtual
+                // Driver-safe flags alone did not protect the HP's 1680×1050
+                // timing. Default to scaling modes that retain a native backing
+                // size and refresh; changing physical timings requires opt-in.
+                let nativeTiming = native.contains {
+                    $0.pixelWidth == mode.pixelWidth && $0.pixelHeight == mode.pixelHeight &&
+                    abs($0.refreshRate - mode.refreshRate) < 0.1
+                }
+                let verified = mode.isUsableForDesktopGUI() && (!external ||
+                    (mode.ioFlags & UInt32(kDisplayModeSafeFlag) != 0 &&
+                     mode.ioFlags & UInt32(kDisplayModeInterlacedFlag) == 0 && nativeTiming))
+                var item = ResolutionMode(width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth,
                     pixelHeight: mode.pixelHeight, refresh: mode.refreshRate, native: mode.ioFlags & UInt32(kDisplayModeNativeFlag) != 0,
                     usable: mode.isUsableForDesktopGUI(), publicMode: mode, privateIndex: nil)
+                item.verified = verified
                 unique[item.id] = item
             }
             for index in 0..<MDPrivateModeCount(display.id) {
@@ -83,7 +115,8 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
                 let scale = Double(mode.density)
                 let item = ResolutionMode(width: Int(mode.width), height: Int(mode.height),
                     pixelWidth: Int((Double(mode.width) * scale).rounded()), pixelHeight: Int((Double(mode.height) * scale).rounded()),
-                    refresh: Double(mode.frequency), native: mode.flags & UInt32(kDisplayModeNativeFlag) != 0, usable: mode.flags & 1 != 0,
+                    refresh: Double(mode.frequency), native: mode.flags & UInt32(kDisplayModeNativeFlag) != 0,
+                    usable: mode.flags & UInt32(kDisplayModeValidFlag | kDisplayModeSafeFlag) == UInt32(kDisplayModeValidFlag | kDisplayModeSafeFlag),
                     publicMode: nil, privateIndex: Int32(bitPattern: mode.modeNumber))
                 if unique[item.id] == nil { unique[item.id] = item }
                 else { unique[item.id]?.privateIndex = item.privateIndex }
@@ -95,6 +128,60 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
             }
         }
         modes = updated
+        if let key = pendingDisplayKey, !context.displays.displays.contains(where: { $0.persistentKey == key }) {
+            if let mode = pendingModeID {
+                var failed = failedModes[key] ?? []
+                if !failed.contains(mode) { failed.append(mode) }
+                failedModes[key] = failed
+                UserDefaults.standard.set(failedModes, forKey: "resolution.failedModes")
+            }
+            revert()
+            message = "The display disconnected. This mode has been blocked; the previous resolution will be restored when it reconnects."
+        }
+        if pendingDisplayKey == nil { restorePending() }
+    }
+
+    fileprivate func selectable(_ mode: ResolutionMode, display: DisplayInfo) -> Bool {
+        guard mode.usable, !(failedModes[display.persistentKey] ?? []).contains(mode.id) else { return false }
+        return display.isBuiltin || display.isVirtual || mode.verified || showUnsafe
+    }
+
+    fileprivate func visible(_ mode: ResolutionMode, display: DisplayInfo) -> Bool {
+        display.isBuiltin || display.isVirtual || showUnsafe || mode.verified
+    }
+
+    private func persistRecoveries() {
+        if let data = try? JSONEncoder().encode(recoveries) {
+            UserDefaults.standard.set(data, forKey: "resolution.recoveries")
+        }
+    }
+
+    private func restorePending() {
+        guard let context else { return }
+        for (key, saved) in recoveries where !restoring.contains(key) {
+            // Never guess between identical panels, or restore a mirrored follower.
+            let matches = context.displays.displays.filter { $0.persistentKey == key }
+            guard matches.count == 1, let display = matches.first,
+                  CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay,
+                  let mode = modes[display.id]?.first(where: { $0.id == saved.modeID && $0.publicMode != nil }) else { continue }
+            restoring.insert(key)
+            let privateIndex = display.isBuiltin || display.isVirtual ? mode.privateIndex : nil
+            DisplayConfiguration.perform({
+                guard DisplayConfiguration.isOnline(display.id) else { return .invalidConnection }
+                return Self.apply(display.id, publicMode: mode.publicMode, privateIndex: privateIndex,
+                                  origin: CGPoint(x: Int(saved.x), y: Int(saved.y)))
+            }) { [weak self] result in
+                guard let self else { return }
+                self.restoring.remove(key)
+                if result == .success {
+                    self.recoveries.removeValue(forKey: key)
+                    self.persistRecoveries()
+                    self.log.info("Restored display \(display.id) by persistent key \(key, privacy: .public)")
+                } else {
+                    self.message = "Previous resolution is awaiting display recovery (\(result.rawValue))."
+                }
+            }
+        }
     }
 
     fileprivate func toggleFavorite(_ mode: ResolutionMode, display: DisplayInfo) {
@@ -105,33 +192,45 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
     }
 
     fileprivate func switchMode(_ mode: ResolutionMode, display: DisplayInfo) {
-        guard running, rollback == nil, DisplayConfiguration.isOnline(display.id),
+        guard running, rollback == nil, recoveries[display.persistentKey] == nil, selectable(mode, display: display),
+              DisplayConfiguration.isOnline(display.id),
               CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay else { return }
         guard let previous = CGDisplayCopyDisplayMode(display.id) else { message = "Unable to save the current mode."; return }
-        let previousPrivate = MDPrivateCurrentMode(display.id)
+        let key = display.persistentKey
+        let previousID = "\(previous.width)x\(previous.height)-\(previous.pixelWidth)x\(previous.pixelHeight)-\(Int((previous.refreshRate * 100).rounded()))"
+        recoveries[key] = Recovery(modeID: previousID,
+                                   x: Int32(display.bounds.minX), y: Int32(display.bounds.minY))
+        persistRecoveries()
+        pendingDisplayKey = key
+        pendingModeID = mode.id
         let token = UUID()
         changeToken = token
-        rollback = { [weak self] in
-            DisplayConfiguration.perform({
-                guard DisplayConfiguration.isOnline(display.id) else { return .success }
-                // Preserve the exact WindowServer mode when that API is available.
-                // Some drivers report success for a public mode without restoring it.
-                return Self.apply(display.id, publicMode: previous, privateIndex: previousPrivate >= 0 ? previousPrivate : nil)
-            }) { result in
-                if result != .success { self?.message = "Unable to restore the previous resolution (\(result.rawValue))." }
-                self?.refresh()
-            }
-        }
+        rollback = { [weak self] in self?.restorePending() }
+        // Physical external displays never use an automatic private CGS fallback.
+        let privateIndex = display.isBuiltin || display.isVirtual || (showUnsafe && mode.publicMode == nil) ? mode.privateIndex : nil
         commit = { [weak self] in
+            guard let self else { return }
+            // Reconfiguration callbacks during Keep must not race its commit
+            // by scheduling the saved rollback before the commit completes.
+            self.restoring.insert(key)
             DisplayConfiguration.perform({
-                Self.apply(display.id, publicMode: mode.publicMode, privateIndex: mode.privateIndex, permanently: true)
-            }) { result in
-                if result != .success { self?.message = "Unable to save this resolution (\(result.rawValue))." }
-                self?.refresh()
+                guard DisplayConfiguration.isOnline(display.id) else { return .invalidConnection }
+                return Self.apply(display.id, publicMode: mode.publicMode, privateIndex: privateIndex, permanently: true)
+            }) { [weak self] result in
+                guard let self else { return }
+                self.restoring.remove(key)
+                if result == .success { self.recoveries.removeValue(forKey: key); self.persistRecoveries() }
+                else { self.message = "Unable to save this resolution (\(result.rawValue))."; self.restorePending() }
+                self.refresh()
             }
         }
+        // Arm recovery before submitting the transaction, including failed/slow modesets.
+        let timer = Timer(timeInterval: 15, repeats: false) { [weak self] _ in self?.revert() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        log.info("Switch display \(display.id) to \(mode.id, privacy: .public), private fallback \(privateIndex != nil)")
         DisplayConfiguration.perform({
-            Self.apply(display.id, publicMode: mode.publicMode, privateIndex: mode.privateIndex)
+            Self.apply(display.id, publicMode: mode.publicMode, privateIndex: privateIndex)
         }) { [weak self] result in
             guard let self, self.running, self.changeToken == token else { return }
             guard result == .success else {
@@ -144,7 +243,7 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
         }
     }
 
-    private static func apply(_ display: CGDirectDisplayID, publicMode: CGDisplayMode?, privateIndex: Int32?, permanently: Bool = false) -> CGError {
+    private static func apply(_ display: CGDirectDisplayID, publicMode: CGDisplayMode?, privateIndex: Int32?, permanently: Bool = false, origin: CGPoint? = nil) -> CGError {
         func transaction(usePrivate: Bool) -> CGError {
             var configuration: CGDisplayConfigRef?
             let begin = CGBeginDisplayConfiguration(&configuration)
@@ -154,6 +253,10 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
             else if let mode = publicMode { result = CGConfigureDisplayWithDisplayMode(configuration, display, mode, nil) }
             else { CGCancelDisplayConfiguration(configuration); return .failure }
             guard result == .success else { CGCancelDisplayConfiguration(configuration); return result }
+            if let origin {
+                let moved = CGConfigureDisplayOrigin(configuration, display, Int32(origin.x), Int32(origin.y))
+                guard moved == .success else { CGCancelDisplayConfiguration(configuration); return moved }
+            }
             let completed = CGCompleteDisplayConfiguration(configuration, permanently ? .permanently : .forSession)
             return completed
         }
@@ -183,15 +286,13 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
         if let frame = screen?.visibleFrame { panel.setFrameOrigin(NSPoint(x: frame.midX - 155, y: frame.midY - 60)) }
         self.panel = panel
         panel.orderFrontRegardless()
-        let timer = Timer(timeInterval: 15, repeats: false) { [weak self] _ in self?.revert() }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 
     fileprivate func keep() {
         timer?.invalidate(); timer = nil
         let action = commit
         commit = nil; rollback = nil; changeToken = nil
+        pendingDisplayKey = nil; pendingModeID = nil
         panel?.close(); panel = nil
         action?()
     }
@@ -200,6 +301,7 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
         timer?.invalidate(); timer = nil
         let action = rollback
         rollback = nil; commit = nil; changeToken = nil
+        pendingDisplayKey = nil; pendingModeID = nil
         panel?.close(); panel = nil
         action?()
     }
@@ -221,7 +323,7 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
     }
 
     func menuSection(for display: DisplayInfo) -> AnyView? {
-        guard CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay, (modes[display.id] ?? []).contains(where: { $0.usable }) else { return nil }
+        guard CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay, (modes[display.id] ?? []).contains(where: { selectable($0, display: display) }) else { return nil }
         return AnyView(ResolutionMenu(feature: self, display: display))
     }
     func settingsView() -> AnyView? { AnyView(ResolutionSettings(feature: self)) }
@@ -241,7 +343,7 @@ private struct ResolutionMenu: View {
     @ObservedObject var feature: ResolutionFeature
     let display: DisplayInfo
     var body: some View {
-        let all = feature.modes[display.id] ?? []
+        let all = (feature.modes[display.id] ?? []).filter { feature.visible($0, display: display) }
         let favoriteIDs = feature.favorites[display.persistentKey] ?? []
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -249,8 +351,8 @@ private struct ResolutionMenu: View {
                 Spacer()
                 Menu(display.currentModeDescription) {
                     ForEach([true, false], id: \.self) { high in
-                        if high || feature.showLow || !all.contains(where: { $0.hiDPI && $0.usable }) {
-                            let group = all.filter { $0.hiDPI == high && $0.usable }
+                        if high || feature.showLow || !all.contains(where: { $0.hiDPI && feature.selectable($0, display: display) }) {
+                            let group = all.filter { $0.hiDPI == high && feature.selectable($0, display: display) }
                             if !group.isEmpty {
                                 Menu(high ? "HiDPI" : "Low resolution") {
                                     ForEach(group) { mode in Button(mode.label) { feature.switchMode(mode, display: display) } }
@@ -262,7 +364,7 @@ private struct ResolutionMenu: View {
             }
             if !favoriteIDs.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack { Image(systemName: "star.fill").foregroundStyle(.secondary); ForEach(all.filter { favoriteIDs.contains($0.id) && $0.usable }) { mode in Button(mode.sizeLabel) { feature.switchMode(mode, display: display) }.controlSize(.small) } }
+                    HStack { Image(systemName: "star.fill").foregroundStyle(.secondary); ForEach(all.filter { favoriteIDs.contains($0.id) && feature.selectable($0, display: display) }) { mode in Button(mode.sizeLabel) { feature.switchMode(mode, display: display) }.controlSize(.small) } }
                 }.fixedSize(horizontal: false, vertical: true)
             }
             if let message = feature.message { Text(message).font(.caption).foregroundStyle(.red) }
@@ -276,19 +378,24 @@ private struct ResolutionSettings: View {
     var body: some View {
         VStack(alignment: .leading) {
             Toggle("Show low-resolution modes", isOn: $feature.showLow)
+            Toggle("Show unverified external display modes", isOn: $feature.showUnsafe)
+            if feature.showUnsafe {
+                Text("Unverified modes can interrupt the monitor signal and may require reconnecting its cable.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             TextField("Filter modes", text: $filter.text)
             if let context = feature.context {
                 ScrollView {
                     ForEach(context.displays.displays) { display in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack { Text(display.name).font(.headline); Spacer(); Button("Set as main display") { feature.setMain(display) }.disabled(display.isMain || display.isMirrored) }
-                            ForEach((feature.modes[display.id] ?? []).filter { filter.text.isEmpty || $0.label.localizedCaseInsensitiveContains(filter.text) }) { mode in
+                            ForEach((feature.modes[display.id] ?? []).filter { feature.visible($0, display: display) && (filter.text.isEmpty || $0.label.localizedCaseInsensitiveContains(filter.text)) }) { mode in
                                 HStack {
                                     Button { feature.toggleFavorite(mode, display: display) } label: { Image(systemName: (feature.favorites[display.persistentKey] ?? []).contains(mode.id) ? "star.fill" : "star") }.buttonStyle(.plain)
                                     Text(mode.label); Text(mode.hiDPI ? "HiDPI" : "Low resolution").foregroundStyle(.secondary)
                                     if !mode.usable { Text("Unavailable for desktop").foregroundStyle(.secondary) }
                                     Spacer()
-                                    Button("Use") { feature.switchMode(mode, display: display) }.disabled(!mode.usable)
+                                    Button("Use") { feature.switchMode(mode, display: display) }.disabled(!feature.selectable(mode, display: display))
                                 }.font(.caption)
                             }
                         }.padding(.vertical, 8)
