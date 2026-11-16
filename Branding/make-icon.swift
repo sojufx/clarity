@@ -154,10 +154,24 @@ func dmgBackground(_ c: CGContext) {
         colors: [color(0x3668C4, 0.20), color(0x3668C4, 0)], stops: [0, 1])
     radial(c, at: CGPoint(x: 490, y: 205), radius: 300,
         colors: [color(0x8755CC, 0.13), color(0x8755CC, 0)], stops: [0, 1])
+    let shelf = CGPath(roundedRect: CGRect(x: 48, y: 95, width: 564, height: 179),
+        cornerWidth: 28, cornerHeight: 28, transform: nil)
+    c.saveGState()
+    c.setShadow(offset: CGSize(width: 0, height: -5), blur: 18, color: color(0x05091B, 0.35))
+    c.addPath(shelf)
+    c.setFillColor(color(0x8C91AA))
+    c.fillPath()
+    c.restoreGState()
+    c.saveGState()
+    c.addPath(shelf)
+    c.clip()
+    c.drawLinearGradient(gradient([color(0xA2A9BE), color(0x8589A4)], [0, 1]),
+        start: CGPoint(x: 48, y: 274), end: CGPoint(x: 612, y: 95), options: [])
+    c.restoreGState()
     centeredText("Clarity", y: 309, font: .systemFont(ofSize: 35, weight: .medium), color: 0xF4F8FF, tracking: -1.1)
     // Finder icon centers: (170, 200), (490, 200), measured from top-left.
-    line(c, [CGPoint(x: 300, y: 200), CGPoint(x: 358, y: 200)], width: 1.6, color: color(0xC0C3E5, 0.55))
-    line(c, [CGPoint(x: 349, y: 208), CGPoint(x: 358, y: 200), CGPoint(x: 349, y: 192)], width: 1.6, color: color(0xC0C3E5, 0.55))
+    line(c, [CGPoint(x: 300, y: 200), CGPoint(x: 358, y: 200)], width: 1.6, color: color(0x30395F, 0.8))
+    line(c, [CGPoint(x: 349, y: 208), CGPoint(x: 358, y: 200), CGPoint(x: 349, y: 192)], width: 1.6, color: color(0x30395F, 0.8))
     centeredText("Drag Clarity to Applications", y: 59, font: .systemFont(ofSize: 13, weight: .regular), color: 0xBCC5E7)
 }
 
