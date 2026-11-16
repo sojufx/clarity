@@ -1,6 +1,6 @@
-# MacDisplay
+# Clarity
 
-MacDisplay is a compact menu bar app for controlling your Mac's displays. It offers HiDPI virtual screens, a resolution switcher with hidden modes, external-monitor brightness, contrast and volume via DDC, brightness-key control, and extra XDR/HDR brightness on MacBook Pro XDR screens.
+Clarity is a compact menu bar app for controlling your Mac's displays. It offers HiDPI virtual screens, a resolution switcher with hidden modes, external-monitor brightness, contrast and volume via DDC, brightness-key control, and extra XDR/HDR brightness on MacBook Pro XDR screens.
 
 ## Requirements
 
@@ -8,17 +8,17 @@ An Apple Silicon Mac running macOS 14 or later.
 
 ## Install
 
-Open the DMG and drag MacDisplay to Applications. The standard build is ad-hoc signed and not notarized, so macOS may block it. Right-click the app and choose **Open**, or use **System Settings → Privacy & Security → Open Anyway**. Alternatively, run:
+Open the DMG and drag Clarity to Applications. The standard build is ad-hoc signed and not notarized, so macOS may block it. Right-click the app and choose **Open**, or use **System Settings → Privacy & Security → Open Anyway**. Alternatively, run:
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/MacDisplay.app
+xattr -dr com.apple.quarantine /Applications/Clarity.app
 ```
 
 Accessibility permission is needed only for brightness-key control.
 
 ## Uninstall
 
-Quit MacDisplay from its menu bar menu, then move `/Applications/MacDisplay.app` to the Trash. You can also remove its Accessibility permission in System Settings.
+Quit Clarity from its menu bar menu, then move `/Applications/Clarity.app` to the Trash. You can also remove its Accessibility permission in System Settings and delete `~/Library/Preferences/app.clarity.display.plist`.
 
 ## Building from source
 

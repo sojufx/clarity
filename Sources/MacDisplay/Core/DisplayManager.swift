@@ -13,13 +13,20 @@ final class DisplayManager: ObservableObject {
 
     private var pendingRefresh = false
 
+    private let callback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
+        guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
+        let manager = Unmanaged<DisplayManager>.fromOpaque(userInfo).takeUnretainedValue()
+        // CoreGraphics may call back off-main. Coalescing and NSScreen are main-only.
+        DispatchQueue.main.async { [weak manager] in manager?.scheduleRefresh() }
+    }
+
     init() {
         refresh()
-        CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
-            guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
-            let manager = Unmanaged<DisplayManager>.fromOpaque(userInfo).takeUnretainedValue()
-            manager.scheduleRefresh()
-        }, Unmanaged.passUnretained(self).toOpaque())
+        CGDisplayRegisterReconfigurationCallback(callback, Unmanaged.passUnretained(self).toOpaque())
+    }
+
+    deinit {
+        CGDisplayRemoveReconfigurationCallback(callback, Unmanaged.passUnretained(self).toOpaque())
     }
 
     private func scheduleRefresh() {

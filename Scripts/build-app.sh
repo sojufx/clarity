@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds MacDisplay.app into ./build. Usage: Scripts/build-app.sh [debug|release] [build-path]
+# Builds Clarity.app into ./build. Usage: Scripts/build-app.sh [debug|release] [build-path]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CONFIG="${1:-release}"
@@ -10,11 +10,12 @@ if [[ "${MACDISPLAY_UNIVERSAL:-0}" == 1 ]]; then
 fi
 swift build -c "$CONFIG" --build-path "$BUILD_PATH" "${ARCH_ARGS[@]}"
 BIN="$(swift build -c "$CONFIG" --build-path "$BUILD_PATH" "${ARCH_ARGS[@]}" --show-bin-path)/MacDisplay"
-APP="${MACDISPLAY_APP_PATH:-build/MacDisplay.app}"
+APP="${MACDISPLAY_APP_PATH:-build/Clarity.app}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/MacDisplay"
+cp "$BIN" "$APP/Contents/MacOS/Clarity"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp Branding/AppIcon.icns Branding/MenuBarIcon.pdf "$APP/Contents/Resources/"
 if [[ -n "${MACDISPLAY_VERSION:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $MACDISPLAY_VERSION" "$APP/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${MACDISPLAY_BUILD_VERSION:?}" "$APP/Contents/Info.plist"

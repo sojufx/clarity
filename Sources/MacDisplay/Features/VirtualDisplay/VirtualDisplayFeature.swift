@@ -25,7 +25,10 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
     private var running = false
     private var reconciling = false
     private var failedConnections: Set<String> = []
+    private var ambiguousConnections: Set<String> = []
     private var mirrorAttempts: [UUID: Int] = [:]
+    private var destroying = Set<UUID>()
+    private var failedCreations = Set<UUID>()
     private let logger = Log.make("virtualdisplay")
     private let defaults: UserDefaults
 
@@ -41,8 +44,9 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
                 let saved = try JSONDecoder().decode([VirtualScreenConfiguration].self, from: data)
                 var identifiers = Set<UUID>()
                 var physicalKeys = Set<String>()
+                var serials = Set<UInt32>()
                 configurations = saved.filter { screen in
-                    guard identifiers.insert(screen.id).inserted else { return false }
+                    guard screen.validationError == nil, identifiers.insert(screen.id).inserted, serials.insert(screen.serial).inserted else { return false }
                     if let key = screen.physicalDisplayKey { return physicalKeys.insert(key).inserted }
                     return true
                 }
@@ -59,7 +63,7 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
         subscription = nil
         mirrorAttempts.removeAll()
         // Never release a mirror source until its physical followers have been detached.
-        for identifier in Array(live.keys) { _ = destroy(identifier) }
+        for identifier in Array(live.keys) { destroy(identifier) }
     }
 
     private func persist() {
@@ -81,41 +85,48 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
             report("Another virtual screen already uses this serial number.")
             return
         }
-        guard let reason = configuration.validationError else {
-            if let existing = configurations.firstIndex(where: { $0.id == configuration.id }) {
-                let previous = configurations[existing]
-                guard previous != configuration else { return }
-                guard destroy(configuration.id) else { return }
-                configurations[existing] = configuration
-            } else { configurations.append(configuration) }
-            persist()
-            error = nil
+        if let reason = configuration.validationError { report(reason); return }
+        guard running else { return }
+        destroy(configuration.id) { [weak self] success in
+            guard let self, success, self.running else { return }
+            if let existing = self.configurations.firstIndex(where: { $0.id == configuration.id }) {
+                self.configurations[existing] = configuration
+            } else { self.configurations.append(configuration) }
+            self.failedCreations.remove(configuration.id)
+            self.persist()
+            self.error = nil
             if configuration.physicalDisplayKey == nil && configuration.enabled {
-                _ = create(configuration)
+                _ = self.create(configuration)
             } else {
-                if let key = configuration.physicalDisplayKey { failedConnections.remove(key) }
-                reconcile()
+                if let key = configuration.physicalDisplayKey { self.failedConnections.remove(key) }
+                self.reconcile()
             }
-            return
         }
-        report(reason)
     }
 
     func remove(_ identifier: UUID) {
-        guard destroy(identifier) else { return }
-        configurations.removeAll { $0.id == identifier }
-        persist()
+        destroy(identifier) { [weak self] success in
+            guard let self, success else { return }
+            self.configurations.removeAll { $0.id == identifier }
+            self.failedCreations.remove(identifier)
+            self.persist()
+        }
     }
 
     func setActive(_ enabled: Bool, configuration: VirtualScreenConfiguration) {
-        guard let index = configurations.firstIndex(where: { $0.id == configuration.id }) else { return }
+        guard running, let index = configurations.firstIndex(where: { $0.id == configuration.id }) else { return }
         if enabled {
+            failedCreations.remove(configuration.id)
             guard create(configuration) else { return }
+            configurations[index].enabled = true
+            persist()
         } else {
-            guard destroy(configuration.id) else { return }
+            destroy(configuration.id) { [weak self] success in
+                guard let self, success, let index = self.configurations.firstIndex(where: { $0.id == configuration.id }) else { return }
+                self.configurations[index].enabled = false
+                self.persist()
+            }
         }
-        configurations[index].enabled = enabled
-        persist()
     }
 
     func isEnabled(for display: DisplayInfo) -> Bool {
@@ -130,9 +141,22 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
 
     func setHiDPI(_ enabled: Bool, for display: DisplayInfo) {
         guard !display.isBuiltin, !display.isVirtual, running else { return }
+        guard context?.displays.displays.filter({ !$0.isVirtual && $0.persistentKey == display.persistentKey }).count == 1 else {
+            report("This monitor has no unique hardware identity. Disconnect its identical peer before linking a HiDPI screen.")
+            return
+        }
         if let index = configurations.firstIndex(where: { $0.physicalDisplayKey == display.persistentKey }) {
-            if !enabled && !destroy(configurations[index].id) { return }
+            if !enabled {
+                let identifier = configurations[index].id
+                destroy(identifier) { [weak self] success in
+                    guard let self, success, let index = self.configurations.firstIndex(where: { $0.id == identifier }) else { return }
+                    self.configurations[index].enabled = false
+                    self.persist()
+                }
+                return
+            }
             configurations[index].enabled = enabled
+            failedCreations.remove(configurations[index].id)
         } else if enabled {
             guard CGDisplayIsInMirrorSet(display.id) == 0 else {
                 report("Stop this display’s existing mirroring before enabling HiDPI.")
@@ -174,6 +198,7 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
 
     @discardableResult
     private func create(_ configuration: VirtualScreenConfiguration) -> Bool {
+        guard !destroying.contains(configuration.id), !failedCreations.contains(configuration.id) else { return false }
         guard live[configuration.id] == nil else { return true }
         guard running, unavailableReason == nil else {
             report(unavailableReason ?? "Virtual screens are stopped.")
@@ -186,6 +211,7 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
             configuration.refreshRate, configuration.hiDPI,
             CGSize(width: configuration.millimetersWide, height: configuration.millimetersHigh), configuration.serial,
             configuration.modes, &displayID, &apiError) else {
+            failedCreations.insert(configuration.id)
             report(apiError as String? ?? "Could not create virtual screen.")
             return false
         }
@@ -203,13 +229,22 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
         let physical = context.displays.displays.filter { !$0.isBuiltin && !$0.isVirtual }
         let connected = Set(physical.map(\.persistentKey))
         failedConnections.formIntersection(connected)
+        let ambiguous = Set(Dictionary(grouping: physical, by: \.persistentKey).filter { $0.value.count > 1 }.keys)
+        failedConnections.subtract(ambiguousConnections.subtracting(ambiguous))
+        ambiguousConnections = ambiguous
         for configuration in configurations {
             if let key = configuration.physicalDisplayKey {
                 guard configuration.enabled, let display = physical.first(where: { $0.persistentKey == key }) else {
-                    _ = destroy(configuration.id)
+                    destroy(configuration.id)
                     continue
                 }
                 guard !failedConnections.contains(key) else { continue }
+                guard physical.filter({ $0.persistentKey == key }).count == 1 else {
+                    failedConnections.insert(key)
+                    destroy(configuration.id)
+                    report("The linked monitor is ambiguous because another connected monitor has the same hardware identity.")
+                    continue
+                }
                 if let instance = live[configuration.id], instance.physicalID == display.id,
                    CGDisplayMirrorsDisplay(display.id) == instance.displayID { continue }
                 guard CGDisplayIsInMirrorSet(display.id) == 0 || live[configuration.id]?.physicalID == display.id else {
@@ -230,13 +265,14 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
 
     private func attemptMirror(_ identifier: UUID, physicalID: CGDirectDisplayID, key: String) {
         guard running, let instance = live[identifier], let attempt = mirrorAttempts[identifier] else { return }
-        guard CGDisplayIsOnline(physicalID) != 0 else {
+        guard DisplayConfiguration.isOnline(physicalID) else {
             mirrorAttempts.removeValue(forKey: identifier)
-            _ = destroy(identifier)
+            destroy(identifier)
             return
         }
+        let displayID = instance.displayID
         // Display creation is asynchronous in WindowServer. Wait for a usable mode before mirroring.
-        if CGDisplayIsOnline(instance.displayID) == 0 || CGDisplayCopyDisplayMode(instance.displayID) == nil {
+        if !DisplayConfiguration.isOnline(displayID) || CGDisplayCopyDisplayMode(displayID) == nil {
             if attempt < 20 {
                 mirrorAttempts[identifier] = attempt + 1
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -247,20 +283,26 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
             mirrorFailed(identifier, key: key, reason: "The virtual screen did not become ready.")
             return
         }
-        let result = configureMirror(physicalID, source: instance.displayID)
-        mirrorAttempts.removeValue(forKey: identifier)
-        if result == .success {
-            live[identifier]?.physicalID = physicalID
-            objectWillChange.send()
-            context?.displays.refresh()
-        } else { mirrorFailed(identifier, key: key, reason: "Mirroring failed (CoreGraphics \(result.rawValue)).") }
+        DisplayConfiguration.perform({
+            guard DisplayConfiguration.isOnline(physicalID), DisplayConfiguration.isOnline(displayID) else { return .invalidConnection }
+            return Self.configureMirror(physicalID, source: displayID)
+        }) { [weak self] result in
+            guard let self, self.running, !self.destroying.contains(identifier),
+                  self.live[identifier]?.displayID == displayID else { return }
+            self.mirrorAttempts.removeValue(forKey: identifier)
+            if result == .success {
+                self.live[identifier]?.physicalID = physicalID
+                self.objectWillChange.send()
+                self.context?.displays.refresh()
+            } else { self.mirrorFailed(identifier, key: key, reason: "Mirroring failed (CoreGraphics \(result.rawValue)).") }
+        }
     }
 
     private func mirrorFailed(_ identifier: UUID, key: String, reason: String) {
         failedConnections.insert(key)
         mirrorAttempts.removeValue(forKey: identifier)
         // A failure must also undo any partially established mirror group before release.
-        _ = destroy(identifier)
+        destroy(identifier)
         if let index = configurations.firstIndex(where: { $0.id == identifier }) {
             configurations[index].enabled = false
             persist()
@@ -268,7 +310,7 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
         report(reason)
     }
 
-    private func configureMirror(_ physicalID: CGDirectDisplayID, source: CGDirectDisplayID) -> CGError {
+    private static func configureMirror(_ physicalID: CGDirectDisplayID, source: CGDirectDisplayID) -> CGError {
         var configuration: CGDisplayConfigRef?
         let begin = CGBeginDisplayConfiguration(&configuration)
         guard begin == .success, let configuration else { return begin == .success ? .failure : begin }
@@ -278,31 +320,40 @@ final class VirtualDisplayFeature: DisplayFeature, ObservableObject {
         return CGCompleteDisplayConfiguration(configuration, .forSession)
     }
 
-    @discardableResult
-    private func destroy(_ identifier: UUID) -> Bool {
+    private func destroy(_ identifier: UUID, completion: @escaping (Bool) -> Void = { _ in }) {
         mirrorAttempts.removeValue(forKey: identifier)
-        guard let instance = live[identifier] else { return true }
-        var count: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &count)
-        var online = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetOnlineDisplayList(count, &online, &count)
-        // Include followers established outside our UI, not just the tracked physical monitor.
-        var followers = Set(online.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == instance.displayID })
-        if let physical = instance.physicalID, CGDisplayIsOnline(physical) != 0,
-           CGDisplayMirrorsDisplay(physical) == instance.displayID { followers.insert(physical) }
-        for follower in followers {
-            let result = configureMirror(follower, source: kCGNullDirectDisplay)
-            guard result == .success else {
-                report("Could not stop mirroring (CoreGraphics \(result.rawValue)). The virtual screen was kept active; try again.")
-                return false
+        guard let instance = live[identifier] else { completion(true); return }
+        guard destroying.insert(identifier).inserted else { completion(false); return }
+        // Keep display ownership on main; queued blocks need only its ID.
+        let displayID = instance.displayID
+        DisplayConfiguration.perform({
+            // Query on the transaction queue, after any in-flight mirror operation.
+            var count: UInt32 = 0
+            let listed = CGGetOnlineDisplayList(0, nil, &count)
+            guard listed == .success else { return listed }
+            var online = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            let filled = CGGetOnlineDisplayList(count, &online, &count)
+            guard filled == .success else { return filled }
+            for follower in online.prefix(Int(count)) where CGDisplayMirrorsDisplay(follower) == displayID {
+                let result = Self.configureMirror(follower, source: kCGNullDirectDisplay)
+                if result != .success { return result }
             }
+            return .success
+        }) { [weak self] result in
+            guard let self else { completion(false); return }
+            self.destroying.remove(identifier)
+            guard result == .success else {
+                self.report("Could not stop mirroring (CoreGraphics \(result.rawValue)). The virtual screen was kept active; try again.")
+                completion(false)
+                return
+            }
+            self.live.removeValue(forKey: identifier)
+            self.activeIDs.removeValue(forKey: identifier)
+            self.context?.displays.knownVirtualDisplayIDs.remove(displayID)
+            // The live dictionary owns the source until followers are detached.
+            self.logger.info("Removed virtual display \(displayID)")
+            completion(true)
         }
-        live.removeValue(forKey: identifier)
-        activeIDs.removeValue(forKey: identifier)
-        context?.displays.knownVirtualDisplayIDs.remove(instance.displayID)
-        // instance remains strongly retained through the end of this method, after unmirroring.
-        logger.info("Removed virtual display \(instance.displayID)")
-        return true
     }
 
     func menuSection(for display: DisplayInfo) -> AnyView? {

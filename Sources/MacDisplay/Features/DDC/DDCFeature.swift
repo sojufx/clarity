@@ -58,6 +58,8 @@ final class DDCFeature: ObservableObject, DisplayFeature {
     private weak var context: AppContext?
     private var subscription: AnyCancellable?
     private var timer: Timer?
+    private var workspaceObservers = Set<AnyCancellable>()
+    private var sleeping = false
     private var running = false
     private var probeGeneration = 0
     private var lastBuiltinBrightness: Double?
@@ -78,6 +80,24 @@ final class DDCFeature: ObservableObject, DisplayFeature {
         mediaKeys.canHandle = { [weak self] action in self?.mediaTarget(action) != nil }
         mediaKeys.adjust = { [weak self] action, step in self?.adjustMediaKey(action, step: step) }
         subscription = context.displays.didReconfigure.sink { [weak self] in self?.reprobe() }
+        let notifications = NSWorkspace.shared.notificationCenter
+        notifications.publisher(for: NSWorkspace.willSleepNotification)
+            .merge(with: notifications.publisher(for: NSWorkspace.screensDidSleepNotification))
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                guard let self else { return }
+                self.sleeping = true
+                self.probeGeneration += 1
+                self.transport.invalidate()
+                self.overlays.removeAll(); self.hud.stop(); self.mediaKeys.stop()
+            }.store(in: &workspaceObservers)
+        notifications.publisher(for: NSWorkspace.didWakeNotification)
+            .merge(with: notifications.publisher(for: NSWorkspace.screensDidWakeNotification))
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                guard let self else { return }
+                self.sleeping = false
+                self.context?.displays.refresh()
+                self.reprobe(); self.updateKeyHandling()
+            }.store(in: &workspaceObservers)
         reprobe()
         updateKeyHandling()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.poll() }
@@ -85,13 +105,13 @@ final class DDCFeature: ObservableObject, DisplayFeature {
 
     func stop() {
         running = false; probeGeneration += 1
-        timer?.invalidate(); timer = nil; subscription = nil
+        timer?.invalidate(); timer = nil; subscription = nil; workspaceObservers.removeAll()
         mediaKeys.stop(); hud.stop(); overlays.removeAll(); transport.stop()
         log.info("DDC stopped; dimming overlays and media key tap removed")
     }
 
     func reprobe() {
-        guard running, let displays = context?.displays.displays else { return }
+        guard running, !sleeping, let displays = context?.displays.displays else { return }
         probeGeneration += 1
         let generation = probeGeneration
         let live = Set(displays.map(\.id))
@@ -129,7 +149,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
                 state.probing = false
             } else if display.isVirtual { state.route = "Virtual display · software dimming"; state.probing = false }
             updated[display.id] = state
-            applyOverlay(state)
+            if !state.probing { applyOverlay(state) }
         }
         states = updated
         transport.probe(displays) { [weak self] results in
@@ -154,6 +174,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
     }
 
     func setBrightness(_ value: Double, state: DDCDisplayState) {
+        guard running, !sleeping, states[state.id] === state, DisplayConfiguration.isOnline(state.id) else { return }
         let value = min(1, max(0, value))
         state.lastBrightnessChange = Date()
         state.error = nil
@@ -179,6 +200,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
     }
 
     func setControl(_ control: DDCControl, fraction: Double, state: DDCDisplayState) {
+        guard running, !sleeping, states[state.id] === state, DisplayConfiguration.isOnline(state.id) else { return }
         let value = min(1, max(0, fraction))
         if control == .contrast { state.contrast = value }
         if control == .volume { state.volume = value }
@@ -188,6 +210,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
     }
 
     func setMuted(_ muted: Bool, state: DDCDisplayState) {
+        guard running, !sleeping, states[state.id] === state, DisplayConfiguration.isOnline(state.id) else { return }
         guard state.controls[.mute] != nil else { return }
         state.muted = muted; state.error = nil
         // MCCS audio mute uses 1 = mute, 2 = unmute (not a continuous range).
@@ -201,12 +224,14 @@ final class DDCFeature: ObservableObject, DisplayFeature {
     }
 
     func setExtraDim(_ value: Double, state: DDCDisplayState) {
+        guard running, !sleeping, states[state.id] === state, DisplayConfiguration.isOnline(state.id) else { return }
         state.extraDim = min(0.9, max(0, value))
         defaults.set(state.extraDim, forKey: state.preferenceKey + ".extraDim")
         applyOverlay(state)
     }
 
     func enableExtraDim(_ enabled: Bool, state: DDCDisplayState) {
+        guard running, !sleeping, states[state.id] === state, DisplayConfiguration.isOnline(state.id) else { return }
         state.allowExtraDim = enabled
         defaults.set(enabled, forKey: state.preferenceKey + ".allowExtraDim")
         applyOverlay(state)
@@ -214,11 +239,13 @@ final class DDCFeature: ObservableObject, DisplayFeature {
 
     private func applyOverlay(_ state: DDCDisplayState) {
         let alpha = state.hasHardwareBrightness ? (state.allowExtraDim ? state.extraDim : 0) : (1 - state.softwareBrightness) * 0.9
-        overlays.set(alpha: alpha, display: state.display)
+        // A mirrored physical panel has no independent compositing surface.
+        // Hardware controls still work; software dimming belongs to the mirror source.
+        overlays.set(alpha: sleeping || CGDisplayMirrorsDisplay(state.id) != kCGNullDirectDisplay ? 0 : alpha, display: state.display)
     }
 
     private func poll() {
-        guard running else { return }
+        guard running, !sleeping else { return }
         let granted = AXIsProcessTrusted()
         if granted != accessibilityGranted || (handleMediaKeys && granted && !mediaKeys.isRunning) { updateKeyHandling() }
         for state in states.values where state.nativeBrightness {
@@ -245,7 +272,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
 
     private func updateKeyHandling() {
         accessibilityGranted = AXIsProcessTrusted()
-        guard running, handleMediaKeys else { mediaKeys.stop(); keyStatus = "Disabled"; return }
+        guard running, !sleeping, handleMediaKeys else { mediaKeys.stop(); keyStatus = "Disabled"; return }
         guard accessibilityGranted else {
             mediaKeys.stop(); keyStatus = "Allow MacDisplay in Accessibility to use display keys."; return
         }
@@ -290,7 +317,9 @@ final class DDCFeature: ObservableObject, DisplayFeature {
     }
 
     func menuSection(for display: DisplayInfo) -> AnyView? {
-        guard let state = states[display.id], display.nsScreen != nil else { return nil }
+        guard let state = states[display.id],
+              state.hasHardwareBrightness || !state.controls.isEmpty ||
+                (display.nsScreen != nil && CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay) else { return nil }
         return AnyView(DDCMenuSection(feature: self, state: state))
     }
     func settingsView() -> AnyView? { AnyView(DDCSettingsView(feature: self)) }

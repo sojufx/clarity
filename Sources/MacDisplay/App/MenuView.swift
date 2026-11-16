@@ -26,6 +26,10 @@ struct MenuView: View {
             HStack {
                 Button("Settings…", action: openSettings)
                 Spacer()
+                Button("About Clarity") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.orderFrontStandardAboutPanel(nil)
+                }
                 Button("Quit") { NSApp.terminate(nil) }
             }
             .buttonStyle(.borderless)

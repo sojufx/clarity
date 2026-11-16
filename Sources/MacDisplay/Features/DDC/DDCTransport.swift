@@ -37,7 +37,14 @@ final class DDCTransport {
     private var writeOrder: [WriteKey] = []
     private var drainScheduled = false
     private var running = true
-    private var generation = 0
+    private let epochLock = NSLock()
+    private var epoch = 0
+    private func currentEpoch() -> Int { epochLock.lock(); defer { epochLock.unlock() }; return epoch }
+    // Called on main so queued IO cannot outlive a topology change, sleep, or quit.
+    func invalidate() {
+        epochLock.lock(); epoch += 1; epochLock.unlock()
+        queue.async { [self] in pending.removeAll(); writeOrder.removeAll(); services.removeAll() }
+    }
     var writeFailed: ((CGDirectDisplayID, DDCControl) -> Void)?
 
     init(serviceProvider: @escaping () -> [MDDDCService] = { MDDDCService.externalServices() }) {
@@ -45,10 +52,10 @@ final class DDCTransport {
     }
 
     func probe(_ displays: [DisplayInfo], completion: @escaping ([CGDirectDisplayID: DDCProbe]) -> Void) {
+        invalidate()
+        let requestEpoch = currentEpoch()
         queue.async { [self] in
-            guard running else { return }
-            generation += 1
-            let currentGeneration = generation
+            guard running, currentEpoch() == requestEpoch else { return }
             pending.removeAll(); writeOrder.removeAll()
             let candidates = serviceProvider()
             let external = displays.filter { !$0.isBuiltin && !$0.isVirtual }.sorted { $0.id < $1.id }
@@ -65,29 +72,31 @@ final class DDCTransport {
                         (exactSerial || display.serialNumber == 0 || $0.serialNumber == 0 || $0.serialNumber == display.serialNumber)
                     }
                     let preferred = matches.first { $0.registryID == previousRoutes[display.id] }
-                    if let service = preferred ?? matches.first {
+                    // Without a serial or a known route, identical panels are ambiguous.
+                    if let service = preferred ?? (matches.count == 1 ? matches.first : nil) {
                         assignments[display.id] = service
                         routes[display.id] = exactSerial ? "DDC · serial matched" : "DDC · vendor/product matched"
                         remaining.removeAll { $0.registryID == service.registryID }
                     }
                 }
             }
-            // Some adapters omit identity. Preserve a live route before deterministic order.
-            for display in external where assignments[display.id] == nil {
-                if let service = remaining.first(where: { $0.registryID == previousRoutes[display.id] }) ?? remaining.first {
-                    assignments[display.id] = service
-                    routes[display.id] = "DDC · connection order (identity unavailable)"
-                    remaining.removeAll { $0.registryID == service.registryID }
-                }
+            // Never route a known identity mismatch, or guess between several adapters.
+            let unmatched = external.filter { assignments[$0.id] == nil }
+            if unmatched.count == 1, remaining.count == 1, let display = unmatched.first,
+               let service = remaining.first, service.vendorID == 0, service.productID == 0 {
+                assignments[display.id] = service
+                routes[display.id] = "DDC · single unidentified connection"
             }
             services = assignments
             previousRoutes = assignments.mapValues(\.registryID)
             var result: [CGDirectDisplayID: DDCProbe] = [:]
             for display in external {
+                guard currentEpoch() == requestEpoch else { return }
                 var probe = DDCProbe()
                 if let service = assignments[display.id] {
                     probe.route = routes[display.id] ?? "DDC"
                     for control in DDCControl.allCases {
+                        guard currentEpoch() == requestEpoch else { return }
                         var value: UInt16 = 0, maximum: UInt16 = 0
                         if service.getVCP(control.rawValue, current: &value, maximum: &maximum),
                            control == .mute || maximum > 0 {
@@ -98,14 +107,18 @@ final class DDCTransport {
                 }
                 result[display.id] = probe
             }
-            guard running, generation == currentGeneration else { return }
-            DispatchQueue.main.async { completion(result) }
+            guard running, currentEpoch() == requestEpoch else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard self?.currentEpoch() == requestEpoch else { return }
+                completion(result)
+            }
         }
     }
 
     func set(_ control: DDCControl, value: UInt16, display: CGDirectDisplayID) {
+        let requestEpoch = currentEpoch()
         queue.async { [self] in
-            guard running, services[display] != nil else { return }
+            guard running, currentEpoch() == requestEpoch, services[display] != nil else { return }
             let key = WriteKey(display: display, control: control)
             if pending[key] == nil { writeOrder.append(key) }
             pending[key] = value
@@ -116,14 +129,18 @@ final class DDCTransport {
     private func scheduleDrain() {
         guard !drainScheduled, !writeOrder.isEmpty, running else { return }
         drainScheduled = true
+        let requestEpoch = currentEpoch()
         queue.asyncAfter(deadline: .now() + 0.06) { [self] in
             drainScheduled = false
-            guard running, !writeOrder.isEmpty else { return }
+            guard running, currentEpoch() == requestEpoch, !writeOrder.isEmpty else { scheduleDrain(); return }
             let key = writeOrder.removeFirst()
-            if let value = pending.removeValue(forKey: key), let service = services[key.display],
+            if let value = pending.removeValue(forKey: key), DisplayConfiguration.isOnline(key.display), let service = services[key.display],
                !service.setVCP(key.control.rawValue, value: value) {
                 log.error("DDC write failed: display \(key.display), VCP \(key.control.rawValue)")
-                DispatchQueue.main.async { [weak self] in self?.writeFailed?(key.display, key.control) }
+                DispatchQueue.main.async { [weak self] in
+                    guard self?.currentEpoch() == requestEpoch else { return }
+                    self?.writeFailed?(key.display, key.control)
+                }
             }
             // Yield between writes so freshly dragged slider values replace pending ones.
             scheduleDrain()
@@ -131,9 +148,9 @@ final class DDCTransport {
     }
 
     func stop() {
+        invalidate()
         queue.async { [self] in
             running = false
-            generation += 1
             pending.removeAll(); writeOrder.removeAll(); services.removeAll()
         }
     }

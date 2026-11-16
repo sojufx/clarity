@@ -1,13 +1,13 @@
-# MacDisplay — our own BetterDisplay-style menu bar app
+# Clarity — our own BetterDisplay-style menu bar app
 
 macOS menu bar app (Apple Silicon, macOS 14+, dev machine: M3 MacBook on macOS 27) for display control.
 Swift Package, no Xcode project. Built with the Command Line Tools only.
 
 ## Build & run
-- `Scripts/build-app.sh debug <build-path>` → `build/MacDisplay.app` (ad-hoc signed). Use your OWN build path
+- `Scripts/build-app.sh debug <build-path>` → `build/Clarity.app` (ad-hoc signed). Use your OWN build path
   (e.g. `.build-ddc`) so parallel workers don't clobber each other. Don't commit `build/`.
-- Run: `open build/MacDisplay.app` or run the binary inside it directly to see stdout.
-- Logs: `Log.make("category")`, view with `log stream --predicate 'subsystem == "local.macdisplay"'`.
+- Run: `open build/Clarity.app` or run the binary inside it directly to see stdout.
+- Logs: `Log.make("category")`, view with `log stream --predicate 'subsystem == "app.clarity.display"'`.
 
 ## Hard toolchain rules
 - NO Swift macros: no `@State`, `@Observable`, `@Bindable`, `#Preview`, `@Entry`, `@Model` — the CLT has no

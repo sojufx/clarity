@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreGraphics
 
 struct DDCMenuSection: View {
     @ObservedObject var feature: DDCFeature
@@ -6,9 +7,11 @@ struct DDCMenuSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            DDCSliderRow(title: state.hasHardwareBrightness ? "Brightness" : "Brightness · software", lowSymbol: "sun.min", highSymbol: "sun.max.fill",
-                         value: Binding(get: { state.hasHardwareBrightness ? state.brightness : state.softwareBrightness },
-                                        set: { feature.setBrightness($0, state: state) }))
+            if state.hasHardwareBrightness || (CGDisplayMirrorsDisplay(state.id) == kCGNullDirectDisplay && state.display.nsScreen != nil) {
+                DDCSliderRow(title: state.hasHardwareBrightness ? "Brightness" : "Brightness · software", lowSymbol: "sun.min", highSymbol: "sun.max.fill",
+                             value: Binding(get: { state.hasHardwareBrightness ? state.brightness : state.softwareBrightness },
+                                            set: { feature.setBrightness($0, state: state) }))
+            }
             if state.controls[.contrast] != nil {
                 DDCSliderRow(title: "Contrast", lowSymbol: "circle.lefthalf.filled", highSymbol: "circle.righthalf.filled",
                              value: Binding(get: { state.contrast }, set: { feature.setControl(.contrast, fraction: $0, state: state) }))

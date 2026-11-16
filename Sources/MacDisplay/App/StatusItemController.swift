@@ -12,7 +12,15 @@ final class StatusItemController: NSObject {
         self.context = context
         super.init()
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "MacDisplay")
+            if let url = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "pdf"),
+               let image = NSImage(contentsOf: url) {
+                image.size = NSSize(width: 18, height: 18)
+                image.isTemplate = true
+                button.image = image
+            } else {
+                button.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "Clarity")
+            }
+            button.setAccessibilityLabel("Clarity")
             button.action = #selector(toggle(_:))
             button.target = self
         }
@@ -43,7 +51,7 @@ final class StatusItemController: NSObject {
                 contentRect: NSRect(x: 0, y: 0, width: 680, height: 500),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered, defer: false)
-            window.title = "MacDisplay Settings"
+            window.title = "Clarity Settings"
             window.isReleasedWhenClosed = false
             window.contentViewController = NSHostingController(
                 rootView: SettingsView()

@@ -53,6 +53,7 @@ private final class EDRWindow {
         layer.isOpaque = false
         window = NSWindow(contentRect: NSRect(x: screen.frame.minX, y: screen.frame.minY, width: 4, height: 4),
                           styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
+        window.isReleasedWhenClosed = false
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -80,7 +81,7 @@ private final class EDRWindow {
         buffer.commit()
     }
 
-    deinit { window.orderOut(nil) }
+    deinit { window.close() }
 }
 
 final class XDRFeature: ObservableObject, DisplayFeature {
@@ -92,10 +93,10 @@ final class XDRFeature: ObservableObject, DisplayFeature {
     @Published private(set) var errors: [CGDirectDisplayID: String] = [:]
     private var originals: [CGDirectDisplayID: GammaTable] = [:]
     private var windows: [CGDirectDisplayID: EDRWindow] = [:]
-    private var context: AppContext?
+    private weak var context: AppContext?
     private var subscriptions = Set<AnyCancellable>()
     private var timer: Timer?
-    private var signals: [DispatchSourceSignal] = []
+    private var sleeping = false
     private let defaults = UserDefaults.standard
     private let log = Log.make("xdr")
 
@@ -103,19 +104,16 @@ final class XDRFeature: ObservableObject, DisplayFeature {
         self.context = context
         displays = context.displays.displays
         atexit { if xdrNeedsRestore { CGDisplayRestoreColorSyncSettings() } }
-        for number in [SIGTERM, SIGINT] {
-            signal(number, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-            source.setEventHandler { [weak self] in
-                self?.stop()
-                exit(128 + number)
-            }
-            source.resume()
-            signals.append(source)
-        }
         context.displays.didReconfigure.sink { [weak self] in self?.reconfigure() }.store(in: &subscriptions)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
+            .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification))
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                self?.sleeping = true
+                self?.restore()
+            }.store(in: &subscriptions)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
-            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.reconfigure() }.store(in: &subscriptions)
+            .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidWakeNotification))
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.sleeping = false; self?.reconfigure() }.store(in: &subscriptions)
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.reconcile() }
         reconcile()
     }
@@ -124,16 +122,20 @@ final class XDRFeature: ObservableObject, DisplayFeature {
         timer?.invalidate()
         timer = nil
         subscriptions.removeAll()
-        for (display, original) in originals { _ = original.apply(to: display, factor: 1) }
-        if !originals.isEmpty { CGDisplayRestoreColorSyncSettings() }
+        restore()
+        context = nil
+    }
+
+    private func restore() {
+        var failed = false
+        for (display, original) in originals where DisplayConfiguration.isOnline(display) {
+            if !original.apply(to: display, factor: 1) { failed = true }
+        }
+        // Preserve the captured calibration; a global reset is only a fallback.
+        if failed { CGDisplayRestoreColorSyncSettings() }
         originals.removeAll()
         windows.removeAll()
-        signals.forEach { $0.cancel() }
-        signals.removeAll()
-        signal(SIGTERM, SIG_DFL)
-        signal(SIGINT, SIG_DFL)
         xdrNeedsRestore = false
-        context = nil
     }
 
     private func key(_ display: DisplayInfo, _ setting: String) -> String { "xdr.\(display.persistentKey).\(setting)" }
@@ -152,7 +154,7 @@ final class XDRFeature: ObservableObject, DisplayFeature {
     func potential(_ display: DisplayInfo) -> Double { max(1, Double(display.nsScreen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1)) }
     func current(_ display: DisplayInfo) -> Double { max(1, Double(display.nsScreen?.maximumExtendedDynamicRangeColorComponentValue ?? 1)) }
     func capable(_ display: DisplayInfo) -> Bool {
-        guard display.nsScreen != nil else { return false }
+        guard !display.isVirtual, !display.isMirrored, display.nsScreen != nil else { return false }
         #if DEBUG
         if option("force") { return true }
         #endif
@@ -178,23 +180,17 @@ final class XDRFeature: ObservableObject, DisplayFeature {
     }
 
     private func reconfigure() {
-        if !originals.isEmpty { CGDisplayRestoreColorSyncSettings() }
-        originals.removeAll()
-        windows.removeAll()
-        xdrNeedsRestore = false
+        restore()
         displays = context?.displays.displays ?? []
         reconcile()
     }
 
     private func reconcile() {
-        let suspended = (option("battery") && onBattery) || (option("lowPower") && ProcessInfo.processInfo.isLowPowerModeEnabled)
+        let suspended = sleeping || (option("battery") && onBattery) || (option("lowPower") && ProcessInfo.processInfo.isLowPowerModeEnabled)
         let active = displays.filter { capable($0) && enabled($0) && !suspended && limit($0) > 1 }
         let activeIDs = Set(active.map(\.id))
         if originals.keys.contains(where: { !activeIDs.contains($0) }) {
-            CGDisplayRestoreColorSyncSettings()
-            originals.removeAll()
-            windows.removeAll()
-            xdrNeedsRestore = false
+            restore()
         }
         for display in active {
             guard let screen = display.nsScreen else { continue }

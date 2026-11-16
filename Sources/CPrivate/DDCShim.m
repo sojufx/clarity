@@ -29,7 +29,7 @@ static void MDLoadAPIs(void) {
 }
 BOOL MDDisplayGetBrightness(CGDirectDisplayID display, float *value) {
     MDLoadAPIs();
-    return brightnessGet && brightnessGet(display, value) == 0;
+    return brightnessGet && brightnessSet && brightnessGet(display, value) == 0;
 }
 BOOL MDDisplaySetBrightness(CGDirectDisplayID display, float value) {
     MDLoadAPIs();

@@ -15,6 +15,9 @@ typedef struct {
 
 static inline int MDPrivateModeCount(CGDirectDisplayID display) {
     CGError (*function)(CGDirectDisplayID, int *) = dlsym(RTLD_DEFAULT, "CGSGetNumberOfDisplayModes");
+    if (!dlsym(RTLD_DEFAULT, "CGSGetDisplayModeDescriptionOfLength") ||
+        !dlsym(RTLD_DEFAULT, "CGSGetCurrentDisplayMode") ||
+        !dlsym(RTLD_DEFAULT, "CGSConfigureDisplayMode")) return 0;
     int count = 0;
     if (!function || function(display, &count) != kCGErrorSuccess) return 0;
     return count >= 0 && count <= 4096 ? count : 0;
