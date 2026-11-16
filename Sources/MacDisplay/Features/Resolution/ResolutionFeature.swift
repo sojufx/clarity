@@ -19,7 +19,7 @@ private struct ResolutionMode: Identifiable {
     var hiDPI: Bool { pixelWidth > width || pixelHeight > height }
     var id: String { "\(width)x\(height)-\(pixelWidth)x\(pixelHeight)-\(Int((refresh * 100).rounded()))" }
     var sizeLabel: String { "\(width) × \(height)" }
-    var rateLabel: String { refresh > 0 ? String(format: "%g Hz", refresh) : "Default refresh" }
+    var rateLabel: String { refresh > 0 ? String(format: "%g Hz", refresh) : "Variable / system refresh" }
     var label: String { "\(sizeLabel) · \(rateLabel)\(native ? " · Native" : "")" }
 }
 
@@ -90,15 +90,20 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
             var unique: [String: ResolutionMode] = [:]
             let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
             let publicModes = CGDisplayCopyAllDisplayModes(display.id, options) as? [CGDisplayMode] ?? []
-            let native = publicModes.filter { $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 }
+            let flaggedNative = publicModes.filter { $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 }
+            let current = CGDisplayCopyDisplayMode(display.id)
+            // Some TV/driver EDIDs omit the native flag. Keep the current working
+            // backing size as the conservative anchor instead of hiding every mode.
+            let native = flaggedNative.isEmpty ? publicModes.filter {
+                $0.pixelWidth == current?.pixelWidth && $0.pixelHeight == current?.pixelHeight
+            } : flaggedNative
             for mode in publicModes {
                 let external = !display.isBuiltin && !display.isVirtual
                 // Driver-safe flags alone did not protect the HP's 1680×1050
                 // timing. Default to scaling modes that retain a native backing
-                // size and refresh; changing physical timings requires opt-in.
+                // size (all published refresh rates remain distinct); changing physical timings requires opt-in.
                 let nativeTiming = native.contains {
-                    $0.pixelWidth == mode.pixelWidth && $0.pixelHeight == mode.pixelHeight &&
-                    abs($0.refreshRate - mode.refreshRate) < 0.1
+                    $0.pixelWidth == mode.pixelWidth && $0.pixelHeight == mode.pixelHeight
                 }
                 let verified = mode.isUsableForDesktopGUI() && (!external ||
                     (mode.ioFlags & UInt32(kDisplayModeSafeFlag) != 0 &&
@@ -326,6 +331,13 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
         guard CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay, (modes[display.id] ?? []).contains(where: { selectable($0, display: display) }) else { return nil }
         return AnyView(ResolutionMenu(feature: self, display: display))
     }
+    func diagnostics(for display: DisplayInfo) -> String {
+        if CGDisplayMirrorsDisplay(display.id) != 0 { return "Hidden: mirrored follower; change the mirror source" }
+        let all = modes[display.id] ?? []
+        let usable = all.filter { selectable($0, display: display) }
+        return "\(all.count) merged modes; \(all.filter { $0.publicMode != nil }.count) public; \(usable.count) selectable; \(all.filter(\.hiDPI).count) HiDPI; \(Set(all.map(\.rateLabel)).sorted().joined(separator: ", ")); " +
+            (usable.isEmpty ? "hidden: driver exposes no safe desktop modes" : "unverified physical timings hidden by default")
+    }
     func settingsView() -> AnyView? { AnyView(ResolutionSettings(feature: self)) }
 }
 
@@ -355,7 +367,15 @@ private struct ResolutionMenu: View {
                             let group = all.filter { $0.hiDPI == high && feature.selectable($0, display: display) }
                             if !group.isEmpty {
                                 Menu(high ? "HiDPI" : "Low resolution") {
-                                    ForEach(group) { mode in Button(mode.label) { feature.switchMode(mode, display: display) } }
+                                    ForEach(Array(Set(group.map(\.sizeLabel))).sorted { left, right in
+                                        (group.first { $0.sizeLabel == left }?.width ?? 0) > (group.first { $0.sizeLabel == right }?.width ?? 0)
+                                    }, id: \.self) { size in
+                                        Menu(size) {
+                                            ForEach(group.filter { $0.sizeLabel == size }) { mode in
+                                                Button(mode.rateLabel + (mode.native ? " · Native" : "")) { feature.switchMode(mode, display: display) }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -364,7 +384,7 @@ private struct ResolutionMenu: View {
             }
             if !favoriteIDs.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack { Image(systemName: "star.fill").foregroundStyle(.secondary); ForEach(all.filter { favoriteIDs.contains($0.id) && feature.selectable($0, display: display) }) { mode in Button(mode.sizeLabel) { feature.switchMode(mode, display: display) }.controlSize(.small) } }
+                    HStack { Image(systemName: "star.fill").foregroundStyle(.secondary); ForEach(all.filter { favoriteIDs.contains($0.id) && feature.selectable($0, display: display) }) { mode in Button("\(mode.sizeLabel) · \(mode.rateLabel)") { feature.switchMode(mode, display: display) }.controlSize(.small) } }
                 }.fixedSize(horizontal: false, vertical: true)
             }
             if let message = feature.message { Text(message).font(.caption).foregroundStyle(.red) }
@@ -408,3 +428,32 @@ private struct ResolutionSettings: View {
 }
 
 private final class ResolutionFilter: ObservableObject { @Published var text = "" }
+
+#if DEBUG
+extension ResolutionFeature {
+    static func compatibilityChecks(_ check: (Bool, String) -> Void) {
+        let feature = ResolutionFeature()
+        let display = DisplayInfo(id: 999, name: "Fixture", vendorID: 123, modelID: 456, serialNumber: 789,
+            isBuiltin: false, isVirtual: false, isMain: false, isMirrored: false, bounds: .zero,
+            pixelWidth: 1920, pixelHeight: 1200, refreshRate: 60)
+        let previous = feature.showUnsafe
+        feature.showUnsafe = false
+        defer { feature.showUnsafe = previous }
+        for rate in [0.0, 59.94, 60, 120, 144, 165, 240] {
+            var mode = ResolutionMode(width: 1920, height: 1200, pixelWidth: 1920, pixelHeight: 1200,
+                refresh: rate, native: true, usable: true, publicMode: nil)
+            check(!feature.selectable(mode, display: display), "unverified physical timing hidden @\(rate)")
+            mode.verified = true
+            check(feature.selectable(mode, display: display), "native backing selectable @\(rate)")
+            feature.failedModes[display.persistentKey] = [mode.id]
+            check(!feature.selectable(mode, display: display), "quarantined timing blocked @\(rate)")
+            feature.failedModes = [:]
+        }
+        let ids = [0.0, 59.94, 60, 120, 144, 165, 240].map { rate in
+            ResolutionMode(width: 1920, height: 1200, pixelWidth: 1920, pixelHeight: 1200,
+                refresh: rate, native: true, usable: true, publicMode: nil).id
+        }
+        check(Set(ids).count == ids.count, "VRR/fractional/high refresh modes stay distinct")
+    }
+}
+#endif

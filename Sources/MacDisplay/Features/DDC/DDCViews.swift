@@ -25,7 +25,7 @@ struct DDCMenuSection: View {
                     Label("Mute", systemImage: state.muted ? "speaker.slash" : "speaker.wave.2")
                 }.toggleStyle(.switch).controlSize(.mini)
             }
-            if state.hasHardwareBrightness, state.allowExtraDim {
+            if state.hasHardwareBrightness, state.allowExtraDim, state.display.nsScreen != nil, CGDisplayMirrorsDisplay(state.id) == 0 {
                 DDCSliderRow(title: "Extra dimming", lowSymbol: "sun.max", highSymbol: "moon.fill",
                              value: Binding(get: { state.extraDim / 0.9 }, set: { feature.setExtraDim($0 * 0.9, state: state) }))
             }
@@ -83,7 +83,7 @@ struct DDCSettingsView: View {
                 ForEach(feature.states.values.sorted { $0.id < $1.id }) { state in
                     DDCCapabilityRow(feature: feature, state: state)
                 }
-                Button("Re-probe") { feature.reprobe() }
+                Button("Re-probe") { feature.reprobe(retryWrites: true) }
             } header: { Text("Display capabilities") }
         }.formStyle(.grouped)
     }
@@ -99,8 +99,12 @@ private struct DDCCapabilityRow: View {
             if !state.probing {
                 let names = DDCControl.allCases.filter { state.controls[$0] != nil }.map(\.label)
                 if !names.isEmpty { Text(names.joined(separator: " · ")).font(.caption) }
-                if !state.hasHardwareBrightness { Text("Software dimming available").font(.caption).foregroundStyle(.secondary) }
-                if state.hasHardwareBrightness {
+                if !state.hasHardwareBrightness { Text(CGDisplayMirrorsDisplay(state.id) == 0 && state.display.nsScreen != nil ? "Software dimming available" : "Software dimming belongs to the mirror source").font(.caption).foregroundStyle(.secondary) }
+                ForEach(DDCControl.allCases, id: \.self) { control in
+                    Text(String(format: "VCP 0x%02X · ", control.rawValue) + control.label + ": " + (state.vcpStatus[control] ?? "Unknown"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if state.hasHardwareBrightness && state.display.nsScreen != nil && CGDisplayMirrorsDisplay(state.id) == 0 {
                     Toggle("Allow extra software dimming below hardware minimum",
                            isOn: Binding(get: { state.allowExtraDim }, set: { feature.enableExtraDim($0, state: state) }))
                         .font(.caption)

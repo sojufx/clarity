@@ -125,7 +125,7 @@ private final class VirtualScreenEditorModel: ObservableObject {
     init(_ configuration: VirtualScreenConfiguration) { screen = configuration }
     func applyAspect(_ value: String) {
         aspect = value
-        let ratios: [String: Double] = ["16:9": 16.0 / 9, "16:10": 1.6, "21:9": 21.0 / 9, "32:9": 32.0 / 9]
+        let ratios: [String: Double] = ["16:9": 16.0 / 9, "16:10": 1.6, "21:9": 21.0 / 9, "32:9": 32.0 / 9, "3:2": 1.5, "Portrait 10:16": 10.0 / 16]
         guard let ratio = ratios[value] else { return }
         screen.height = Int((Double(screen.width) / ratio / 2).rounded()) * 2
         screen.millimetersHigh = screen.millimetersWide / ratio
@@ -146,7 +146,7 @@ private struct VirtualScreenEditor: View {
             Form {
                 TextField("Name", text: $model.screen.name)
                 Picker("Aspect ratio", selection: Binding(get: { model.aspect }, set: { model.applyAspect($0) })) {
-                    ForEach(["Custom", "16:9", "16:10", "21:9", "32:9"], id: \.self) { Text($0) }
+                    ForEach(["Custom", "16:9", "16:10", "21:9", "32:9", "3:2", "Portrait 10:16"], id: \.self) { Text($0) }
                 }
                 HStack {
                     TextField("Backing width", value: $model.screen.width, format: .number.grouping(.never))

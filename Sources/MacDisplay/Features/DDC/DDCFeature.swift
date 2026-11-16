@@ -7,6 +7,7 @@ final class DDCDisplayState: ObservableObject, Identifiable {
     let id: CGDirectDisplayID
     var display: DisplayInfo
     @Published var controls: [DDCControl: DDCReading] = [:]
+    @Published var vcpStatus: [DDCControl: String] = [:]
     @Published var nativeBrightness = false
     @Published var brightness: Double = 1
     @Published var contrast: Double = 0.5
@@ -73,9 +74,24 @@ final class DDCFeature: ObservableObject, DisplayFeature {
     func start(context: AppContext) {
         self.context = context
         running = true
-        transport.writeFailed = { [weak self] display, control in
-            guard let self, self.running else { return }
-            self.states[display]?.error = "\(control.label) did not reach the monitor. Try Re-probe."
+        transport.writeVerified = { [weak self] display, control, reading, reason in
+            guard let self, self.running, let state = self.states[display] else { return }
+            if let reason {
+                state.controls.removeValue(forKey: control)
+                state.vcpStatus[control] = reason + " · control hidden; Re-probe to retry"
+                if reason.hasPrefix("Write ignored") {
+                    self.defaults.set(reason, forKey: state.preferenceKey + ".vcp.\(control.rawValue).readonly")
+                }
+                state.error = "\(control.label): \(reason)."
+                self.applyOverlay(state)
+            } else if let reading {
+                state.controls[control] = reading
+                state.vcpStatus[control] = "Writable · verified \(reading.current)/\(reading.maximum)"
+                if control == .brightness { state.brightness = reading.fraction }
+                if control == .contrast { state.contrast = reading.fraction }
+                if control == .volume { state.volume = reading.fraction }
+                if control == .mute { state.muted = reading.current == 1 }
+            }
         }
         mediaKeys.canHandle = { [weak self] action in self?.mediaTarget(action) != nil }
         mediaKeys.adjust = { [weak self] action, step in self?.adjustMediaKey(action, step: step) }
@@ -110,7 +126,12 @@ final class DDCFeature: ObservableObject, DisplayFeature {
         log.info("DDC stopped; dimming overlays and media key tap removed")
     }
 
-    func reprobe() {
+    func reprobe(retryWrites: Bool = false) {
+        if retryWrites {
+            for state in states.values {
+                for control in DDCControl.allCases { defaults.removeObject(forKey: state.preferenceKey + ".vcp.\(control.rawValue).readonly") }
+            }
+        }
         guard running, !sleeping, let displays = context?.displays.displays else { return }
         probeGeneration += 1
         let generation = probeGeneration
@@ -137,26 +158,38 @@ final class DDCFeature: ObservableObject, DisplayFeature {
             state.display = display; state.probing = true; state.error = nil
             state.controls = [:]
             state.nativeBrightness = false
-            if display.isBuiltin {
+            state.vcpStatus = Dictionary(uniqueKeysWithValues: DDCControl.allCases.map { ($0, display.supportsDDC ? "Probing" : "Not routed for \(display.displayClass.rawValue)") })
+            if !display.isVirtual {
                 var brightness: Float = 0
-                if MDDisplayGetBrightness(display.id, &brightness), brightness.isFinite {
+                if MDDisplayGetBrightness(display.id, &brightness), brightness.isFinite, (0...1).contains(brightness) {
                     state.nativeBrightness = true
                     state.brightness = min(1, max(0, Double(brightness)))
                     defaults.set(state.brightness, forKey: state.preferenceKey + ".brightness")
-                    state.route = "Built-in · DisplayServices"
+                    state.route = "Native brightness · DisplayServices"
+                    state.vcpStatus = Dictionary(uniqueKeysWithValues: DDCControl.allCases.map { ($0, "Hidden: native brightness route; no DDC") })
                     log.info("Built-in display \(display.id): brightness \(brightness)")
-                } else { state.route = "Built-in · software dimming" }
-                state.probing = false
+                } else { state.route = "Native brightness unavailable · software dimming" }
+                state.probing = display.supportsDDC && !state.nativeBrightness
             } else if display.isVirtual { state.route = "Virtual display · software dimming"; state.probing = false }
             updated[display.id] = state
             if !state.probing { applyOverlay(state) }
         }
         states = updated
-        transport.probe(displays) { [weak self] results in
+        transport.probe(displays, excludingNative: Set(updated.values.filter(\.nativeBrightness).map(\.id))) { [weak self] results in
             guard let self, self.running, self.probeGeneration == generation else { return }
             for (id, probe) in results {
                 guard let state = self.states[id] else { continue }
-                state.controls = probe.controls; state.route = probe.route; state.probing = false
+                state.controls = probe.controls
+                for control in DDCControl.allCases {
+                    if let reading = probe.controls[control] {
+                        state.vcpStatus[control] = "Readable \(reading.current)/\(reading.maximum) · write not yet verified"
+                    } else { state.vcpStatus[control] = "Unsupported or no valid reply" }
+                    if let reason = self.defaults.string(forKey: state.preferenceKey + ".vcp.\(control.rawValue).readonly") {
+                        state.controls.removeValue(forKey: control)
+                        state.vcpStatus[control] = reason + " · hidden (saved read-back failure)"
+                    }
+                }
+                state.route = probe.route; state.probing = false
                 if let value = probe.controls[.brightness] { state.brightness = value.fraction }
                 if let value = probe.controls[.contrast] { state.contrast = value.fraction }
                 if let value = probe.controls[.volume] { state.volume = value.fraction }
@@ -180,7 +213,10 @@ final class DDCFeature: ObservableObject, DisplayFeature {
         state.error = nil
         if state.nativeBrightness {
             guard MDDisplaySetBrightness(state.id, Float(value)) else {
-                state.error = "Built-in brightness could not be changed. Try Re-probe."
+                state.nativeBrightness = false
+                state.route = "DisplayServices write failed · software dimming"
+                state.error = "Native brightness failed; software dimming is available."
+                applyOverlay(state)
                 return
             }
             state.brightness = value
@@ -257,7 +293,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
                 state.brightness = brightness
                 defaults.set(brightness, forKey: state.preferenceKey + ".brightness")
             }
-            if syncBrightness, lastBuiltinBrightness == nil || abs((lastBuiltinBrightness ?? brightness) - brightness) > 0.002 {
+            if state.display.isBuiltin, syncBrightness, lastBuiltinBrightness == nil || abs((lastBuiltinBrightness ?? brightness) - brightness) > 0.002 {
                 lastBuiltinBrightness = brightness
                 syncExternals(to: brightness)
             }
@@ -297,6 +333,9 @@ final class DDCFeature: ObservableObject, DisplayFeature {
         case .volume: control = .volume
         case .mute: control = .mute
         }
+        if control == .brightness {
+            return state.hasHardwareBrightness || (state.display.nsScreen != nil && CGDisplayMirrorsDisplay(state.id) == 0) ? state : nil
+        }
         return state.controls[control] != nil ? state : nil
     }
 
@@ -304,8 +343,9 @@ final class DDCFeature: ObservableObject, DisplayFeature {
         guard let state = mediaTarget(action), let screen = state.display.nsScreen else { return }
         switch action {
         case .brightness:
-            setBrightness(state.brightness + step, state: state)
-            hud.show(symbol: "sun.max.fill", label: "Brightness \(Int(state.brightness * 100))%", fraction: state.brightness, screen: screen)
+            setBrightness((state.hasHardwareBrightness ? state.brightness : state.softwareBrightness) + step, state: state)
+            let level = state.hasHardwareBrightness ? state.brightness : state.softwareBrightness
+            hud.show(symbol: "sun.max.fill", label: "Brightness \(Int(level * 100))%", fraction: level, screen: screen)
         case .volume:
             setControl(.volume, fraction: state.volume + step, state: state)
             if state.muted, state.controls[.mute] != nil { setMuted(false, state: state) }
@@ -321,6 +361,12 @@ final class DDCFeature: ObservableObject, DisplayFeature {
               state.hasHardwareBrightness || !state.controls.isEmpty ||
                 (display.nsScreen != nil && CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay) else { return nil }
         return AnyView(DDCMenuSection(feature: self, state: state))
+    }
+    func diagnostics(for display: DisplayInfo) -> String {
+        guard let state = states[display.id] else { return "Waiting for probe" }
+        let dim = display.nsScreen == nil ? "hidden: no compositing surface" : (CGDisplayMirrorsDisplay(display.id) == 0 ? "available (whole mirror group for mirror sources)" : "hidden: use mirror source")
+        let controls = DDCControl.allCases.map { String(format: "VCP 0x%02X", $0.rawValue) + " \($0.label): " + (state.vcpStatus[$0] ?? "Not probed") }.joined(separator: "; ")
+        return "\(state.route); software dim \(dim); \(controls)"
     }
     func settingsView() -> AnyView? { AnyView(DDCSettingsView(feature: self)) }
 }

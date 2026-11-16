@@ -8,3 +8,5 @@
 #import "PrivateDDC.h"              // owner: DDC feature
 #import "PrivateDisplayModes.h"     // owner: Resolution feature
 #import "PrivateXDR.h"              // owner: XDR feature
+
+#import "PrivateDisplayMetadata.h"

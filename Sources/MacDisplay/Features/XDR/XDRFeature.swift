@@ -91,7 +91,7 @@ final class XDRFeature: ObservableObject, DisplayFeature {
     @Published private(set) var displays: [DisplayInfo] = []
     @Published private(set) var revision = 0
     @Published private(set) var errors: [CGDirectDisplayID: String] = [:]
-    private var originals: [CGDirectDisplayID: GammaTable] = [:]
+    private var originals: [CGDirectDisplayID: (key: String, table: GammaTable)] = [:]
     private var windows: [CGDirectDisplayID: EDRWindow] = [:]
     private weak var context: AppContext?
     private var subscriptions = Set<AnyCancellable>()
@@ -129,7 +129,9 @@ final class XDRFeature: ObservableObject, DisplayFeature {
     private func restore() {
         var failed = false
         for (display, original) in originals where DisplayConfiguration.isOnline(display) {
-            if !original.apply(to: display, factor: 1) { failed = true }
+            // A numeric display ID can be reused by a different monitor after hotplug.
+            guard context?.displays.display(display)?.persistentKey == original.key else { continue }
+            if !original.table.apply(to: display, factor: 1) { failed = true }
         }
         // Preserve the captured calibration; a global reset is only a fallback.
         if failed { CGDisplayRestoreColorSyncSettings() }
@@ -186,6 +188,8 @@ final class XDRFeature: ObservableObject, DisplayFeature {
     }
 
     private func reconcile() {
+        context?.displays.refresh() // also publishes HDR/headroom changes without a modeset
+        displays = context?.displays.displays ?? []
         let suspended = sleeping || (option("battery") && onBattery) || (option("lowPower") && ProcessInfo.processInfo.isLowPowerModeEnabled)
         let active = displays.filter { capable($0) && enabled($0) && !suspended && limit($0) > 1 }
         let activeIDs = Set(active.map(\.id))
@@ -200,8 +204,10 @@ final class XDRFeature: ObservableObject, DisplayFeature {
                 continue
             }
             windows[display.id]?.render()
-            if originals[display.id] == nil { originals[display.id] = GammaTable(display: display.id) }
-            guard let original = originals[display.id] else {
+            if originals[display.id] == nil, let table = GammaTable(display: display.id) {
+                originals[display.id] = (display.persistentKey, table)
+            }
+            guard let original = originals[display.id]?.table else {
                 errors[display.id] = "Unable to read the display transfer table."
                 windows.removeValue(forKey: display.id)
                 continue
@@ -222,6 +228,14 @@ final class XDRFeature: ObservableObject, DisplayFeature {
         revision += 1
     }
 
+    func diagnostics(for display: DisplayInfo) -> String {
+        let headroom = String(format: "EDR potential %.2f×, current %.2f×", potential(display), current(display))
+        if display.isVirtual { return headroom + "; hidden: virtual/remote driver" }
+        if display.isMirrored { return headroom + "; hidden: mirrored display" }
+        if display.nsScreen == nil { return headroom + "; hidden: no screen surface" }
+        if !capable(display) { return headroom + "; hidden: HDR/EDR unavailable in current display mode" }
+        return headroom + "; available; " + (errors[display.id] ?? "dynamic headroom is polled every 5s")
+    }
     func menuSection(for display: DisplayInfo) -> AnyView? {
         guard capable(display) else { return nil }
         return AnyView(XDRMenu(feature: self, display: display))
@@ -271,7 +285,7 @@ private struct XDRSettings: View {
                                 Text("\(Int(min(feature.cap(display), feature.maximumCap(display)) * 100))%").monospacedDigit()
                             }
                         } else {
-                            Text("Extended brightness unavailable on this display.").font(.caption).foregroundStyle(.secondary)
+                            Text(feature.diagnostics(for: display)).font(.caption).foregroundStyle(.secondary)
                         }
                         if let error = feature.errors[display.id] { Text(error).font(.caption).foregroundStyle(.red) }
                     }

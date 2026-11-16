@@ -18,11 +18,11 @@ struct VirtualScreenConfiguration: Codable, Identifiable, Equatable {
 
     var validationError: String? {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Enter a screen name." }
-        if !(640...16384).contains(width) || !(400...16384).contains(height) {
-            return "Backing dimensions must be between 640 × 400 and 16384 × 16384 pixels."
+        if !(400...16384).contains(width) || !(400...16384).contains(height) {
+            return "Backing dimensions must be between 400 × 400 and 16384 × 16384 pixels."
         }
         if width % 2 != 0 || height % 2 != 0 { return "Use even backing dimensions for HiDPI scaling." }
-        if !refreshRate.isFinite || !(24...240).contains(refreshRate) { return "Refresh rate must be between 24 and 240 Hz." }
+        if !refreshRate.isFinite || !(1...1000).contains(refreshRate) { return "Refresh rate must be between 1 and 1000 Hz." }
         if !millimetersWide.isFinite || !millimetersHigh.isFinite || !(10...5000).contains(millimetersWide) || !(10...5000).contains(millimetersHigh) {
             return "Physical dimensions must be between 10 and 5000 mm."
         }
@@ -36,13 +36,27 @@ struct VirtualScreenConfiguration: Codable, Identifiable, Equatable {
         let divisor = hiDPI ? 2 : 1
         let maximumWidth = width / divisor
         let maximumHeight = height / divisor
-        let ratio = Double(width) / Double(height)
+        // Scale both axes together, including portrait and unusual aspect ratios.
+        // Integer multiples of the reduced ratio avoid stretching a 32:9 or 3:2 panel.
+        func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
+        let common = gcd(maximumWidth, maximumHeight)
+        let unitW = maximumWidth / common, unitH = maximumHeight / common
         var sizes = [(maximumWidth, maximumHeight)]
-        for candidate in [3200, 3008, 2880, 2560, 2304, 2048, 1920, 1728, 1680, 1600, 1440, 1280, 1024, 960, 800] where candidate < maximumWidth {
-            let h = Int((Double(candidate) / ratio / 2).rounded()) * 2
-            if h >= 400 && h <= maximumHeight { sizes.append((candidate, h)) }
+        let longest = max(maximumWidth, maximumHeight)
+        for candidate in [7680, 6400, 6016, 5120, 3840, 3440, 3200, 3008, 2880, 2560, 2304, 2048, 1920, 1728, 1680, 1600, 1440, 1280, 1024, 960, 800] where candidate < longest {
+            let multiple = Int((Double(candidate) / Double(max(unitW, unitH))).rounded(.down))
+            let w = unitW * multiple, h = unitH * multiple
+            if min(w, h) >= 400, w <= maximumWidth, h <= maximumHeight,
+               !sizes.contains(where: { $0 == (w, h) }) { sizes.append((w, h)) }
         }
         return sizes.map { ["width": NSNumber(value: $0.0), "height": NSNumber(value: $0.1)] }
+    }
+
+    static func orientedSize(width: Int, height: Int, rotation: Double, bounds: CGSize) -> (Int, Int) {
+        guard Int(rotation.rounded()) % 180 == 90, bounds.width > 0, bounds.height > 0 else { return (width, height) }
+        // Most drivers expose unrotated mode dimensions; a few already rotate them.
+        let ratio = Double(width) / Double(height), visible = Double(bounds.width / bounds.height)
+        return abs(log((1 / ratio) / visible)) < abs(log(ratio / visible)) ? (height, width) : (width, height)
     }
 
     static let presets: [(String, Int, Int)] = [

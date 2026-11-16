@@ -18,11 +18,14 @@ protocol DisplayFeature: AnyObject {
     func menuSection(for display: DisplayInfo) -> AnyView?
     /// Optional section below all display cards.
     func globalMenuSection() -> AnyView?
+    /// Human-readable support, hidden reasons, and capability evidence for bug reports.
+    func diagnostics(for display: DisplayInfo) -> String
     /// Optional settings tab.
     func settingsView() -> AnyView?
 }
 
 extension DisplayFeature {
+    func diagnostics(for display: DisplayInfo) -> String { "No capability report" }
     func stop() {}
     func menuSection(for display: DisplayInfo) -> AnyView? { nil }
     func globalMenuSection() -> AnyView? { nil }
