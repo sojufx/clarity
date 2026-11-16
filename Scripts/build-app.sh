@@ -4,12 +4,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 CONFIG="${1:-release}"
 BUILD_PATH="${2:-.build}"
-swift build -c "$CONFIG" --build-path "$BUILD_PATH"
-BIN="$(swift build -c "$CONFIG" --build-path "$BUILD_PATH" --show-bin-path)/MacDisplay"
-APP="build/MacDisplay.app"
+ARCH_ARGS=()
+if [[ "${MACDISPLAY_UNIVERSAL:-0}" == 1 ]]; then
+  ARCH_ARGS=(--arch arm64 --arch x86_64)
+fi
+swift build -c "$CONFIG" --build-path "$BUILD_PATH" "${ARCH_ARGS[@]}"
+BIN="$(swift build -c "$CONFIG" --build-path "$BUILD_PATH" "${ARCH_ARGS[@]}" --show-bin-path)/MacDisplay"
+APP="${MACDISPLAY_APP_PATH:-build/MacDisplay.app}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MacDisplay"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-codesign --force --deep --sign - "$APP"
+if [[ -n "${MACDISPLAY_VERSION:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $MACDISPLAY_VERSION" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${MACDISPLAY_BUILD_VERSION:?}" "$APP/Contents/Info.plist"
+fi
+if [[ -n "${DEVELOPER_ID:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
+  codesign --force --deep --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP"
+else
+  codesign --force --deep --sign - "$APP"
+fi
 echo "Built $APP"
