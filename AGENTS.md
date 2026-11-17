@@ -36,6 +36,16 @@ Swift Package, no Xcode project. Built with the Command Line Tools only.
 | Brightness/contrast/volume (DDC + software dim + keys) | Features/DDC | PrivateDDC.h |
 | XDR/HDR extra brightness | Features/XDR | PrivateXDR.h |
 
+## Feature owners (v2)
+| Feature | Folder | Notes |
+|---|---|---|
+| Picture-in-picture + screen streaming | Features/Streaming | ScreenCaptureKit, Screen Recording permission |
+| Arrangement presets + per-app profiles | Features/Presets | |
+| CLI + URL scheme + Shortcuts/AppleScript | Features/Automation, Sources/ClarityCLI | owns Package.swift changes |
+
+Need a public method on another feature? Don't edit that feature's existing files — add an extension in a NEW file in
+that feature's folder named `<Feature>+<YourFeature>.swift` (e.g. `DDCFeature+Presets.swift`), using only internal API.
+
 Shared files (`Core/`, `App/`, `Package.swift`, `CPrivate.h`) — change only if truly necessary, keep the change
 minimal and additive, and say so in your final report.
 
