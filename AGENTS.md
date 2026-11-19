@@ -4,10 +4,18 @@ macOS menu bar app (Apple Silicon, macOS 14+, dev machine: M3 MacBook on macOS 2
 Swift Package, no Xcode project. Built with the Command Line Tools only.
 
 ## Build & run
-- `Scripts/build-app.sh debug <build-path>` → `build/Clarity.app` (ad-hoc signed). Use your OWN build path
+- `Scripts/build-app.sh debug <build-path>` → `build/Clarity.app` (uses **Clarity Local Signing** when available,
+  otherwise warns and falls back to ad-hoc signing). Run `Scripts/setup-local-signing.sh` once to create the
+  code-signing identity in the login keychain; approve Keychain prompts in macOS. Never replace it on rebuild.
+  Use your OWN build path
   (e.g. `.build-ddc`) so parallel workers don't clobber each other. Don't commit `build/`.
 - Run: `open build/Clarity.app` or run the binary inside it directly to see stdout.
 - Logs: `Log.make("category")`, view with `log stream --predicate 'subsystem == "app.clarity.display"'`.
+- Friends keep TCC permissions across updates only with the same bundle id and signing identity. Back up
+  **Clarity Local Signing** including its private key: Keychain Access → login → My Certificates → select the
+  identity → File → Export Items → encrypted `.p12`. Store it outside the repo. Import the `.p12` to restore on
+  another build Mac; trust for code signing locally. Losing/replacing it requires friends to re-grant once.
+  See README's stable signing section. `CLARITY_SIGNING_IDENTITY` / `DEVELOPER_ID` override local signing.
 
 ## Hard toolchain rules
 - NO Swift macros: no `@State`, `@Observable`, `@Bindable`, `#Preview`, `@Entry`, `@Model` — the CLT has no

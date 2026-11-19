@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 CONFIG="${1:-release}"
 BUILD_PATH="${2:-.build}"
 ARCH_ARGS=()
+source Scripts/signing.sh
 if [[ "${MACDISPLAY_UNIVERSAL:-0}" == 1 ]]; then
   ARCH_ARGS=(--arch arm64 --arch x86_64)
 fi
@@ -22,9 +23,6 @@ if [[ -n "${MACDISPLAY_VERSION:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $MACDISPLAY_VERSION" "$APP/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${MACDISPLAY_BUILD_VERSION:?}" "$APP/Contents/Info.plist"
 fi
-if [[ -n "${DEVELOPER_ID:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
-  codesign --force --deep --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP"
-else
-  codesign --force --deep --sign - "$APP"
-fi
+clarity_sign "$APP/Contents/MacOS/clarity-cli" app.clarity.display.cli
+clarity_sign "$APP" app.clarity.display
 echo "Built $APP"

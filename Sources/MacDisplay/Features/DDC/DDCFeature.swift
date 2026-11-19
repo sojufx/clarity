@@ -308,9 +308,10 @@ final class DDCFeature: ObservableObject, DisplayFeature {
 
     private func updateKeyHandling() {
         accessibilityGranted = AXIsProcessTrusted()
+        log.info("Accessibility permission: AXIsProcessTrusted=\(self.accessibilityGranted); \(ClarityPermissionDiagnostics.summary, privacy: .public); pid=\(ProcessInfo.processInfo.processIdentifier)")
         guard running, !sleeping, handleMediaKeys else { mediaKeys.stop(); keyStatus = "Disabled"; return }
         guard accessibilityGranted else {
-            mediaKeys.stop(); keyStatus = "Allow MacDisplay in Accessibility to use display keys."; return
+            mediaKeys.stop(); keyStatus = "Allow Clarity in Accessibility to use display keys."; return
         }
         keyStatus = mediaKeys.start() ? "Active · targets the external display under the pointer" : "Could not install key tap. Check Accessibility and Input Monitoring, then retry."
     }
@@ -322,6 +323,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
         updateKeyHandling()
     }
     func retryMediaKeys() { mediaKeys.stop(); updateKeyHandling() }
+    func relaunchForAccessibility() { ClarityRelaunch.perform() }
 
     private func mediaTarget(_ action: DDCMediaKeys.Action) -> DDCDisplayState? {
         let point = NSEvent.mouseLocation

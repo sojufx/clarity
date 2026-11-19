@@ -8,7 +8,7 @@ An Apple Silicon Mac running macOS 14 or later.
 
 ## Install
 
-Open the DMG and drag Clarity to Applications. The standard build is ad-hoc signed and not notarized, so macOS may block it. Right-click the app and choose **Open**, or use **System Settings → Privacy & Security → Open Anyway**. Alternatively, run:
+Open the DMG and drag Clarity to Applications. Local builds are not notarized, so macOS may block them. Right-click the app and choose **Open**, or use **System Settings → Privacy & Security → Open Anyway**. Alternatively, run:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Clarity.app
@@ -23,6 +23,24 @@ Quit Clarity from its menu bar menu, then move `/Applications/Clarity.app` to th
 ## Building from source
 
 Install the Xcode Command Line Tools, then run `Scripts/package.sh`. The release ZIP and DMG appear in `dist/`. Use `Scripts/package.sh --universal` to try an Apple Silicon and Intel build; universal builds depend on toolchain support. Set both `DEVELOPER_ID` and `NOTARY_PROFILE` to sign and notarize using a Developer ID identity and an existing notarytool keychain profile.
+
+### Stable signing and permissions
+
+Before your first development build or release to friends, run `Scripts/setup-local-signing.sh` once. It creates **Clarity Local Signing**, a self-signed code-signing certificate and private key in your login keychain, and asks macOS to trust it for code signing for your user. Approve any Keychain prompt in macOS. The script is idempotent: it reuses an existing valid identity and refuses to replace a certificate whose private key or trust needs repair. It never asks for your login password in the terminal.
+
+`Scripts/build-app.sh debug .build-permissions` and `Scripts/package.sh` automatically sign the app, bundled CLI, and DMG with that identity when available. An explicit `CLARITY_SIGNING_IDENTITY` or `DEVELOPER_ID` takes priority; a Developer ID works independently of notarization. Without an identity builds fall back to ad-hoc signing with a warning. An unusable existing local identity fails the build instead of silently switching to ad-hoc signing. A self-signed certificate stabilizes TCC identity; it does not provide Apple notarization or remove Gatekeeper warnings on friends' Macs.
+
+**Back up the identity before sharing builds.** In Keychain Access, select **login → My Certificates → Clarity Local Signing**, expand it to verify the private key is present, select the identity, then **File → Export Items… → Personal Information Exchange (.p12)**. Choose a strong export password and store the encrypted `.p12` and password securely outside this repository. Restore by importing that `.p12` into the login keychain of your build Mac and setting the certificate's **Code Signing** trust to **Always Trust** for local signing. Do not export all identities or commit the private key. A `.cer` alone cannot sign updates.
+
+Friends retain Screen Recording and Accessibility grants across updates when the bundle identifier and signing identity stay the same. Keep signing every update with the backed-up identity. Losing/replacing it, or switching from an ad-hoc build to a certificate, requires everyone to grant permissions once again. Ad-hoc signatures bind permissions to a binary's cdhash, which changes when code changes.
+
+For the one-time migration, quit every copy of Clarity. In **System Settings → Privacy & Security**, remove the old Clarity entries from **Screen & System Audio Recording** and **Accessibility**, then add the exact app you run and enable it. For development that is `build/Clarity.app`; keeping it in `/Applications` is recommended for installation but is not required for capture. Click **Relaunch** in Clarity's Streaming or Keyboard settings. The app checks actual ScreenCaptureKit access as well as logging CoreGraphics preflight, and checks Accessibility with `AXIsProcessTrusted()`. No capture audio permission is needed: streams contain video only.
+
+Old copies with the same bundle identifier can confuse System Settings and its **Quit & Reopen** action. In the **+** file chooser, press **⌘⇧G** and enter the full path to the intended `Clarity.app`; selecting the name alone can grant a different copy. Archive/remove obsolete app bundles or unregister each old path with `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u '/path/to/old/Clarity.app'`, then register the current path with `lsregister -f` using the same tool. Launch the current bundle by its full path. Do not reset permissions on every rebuild.
+
+When updating an installed copy, quit it and replace it in the same location instead of leaving another copy beside it or running from the mounted DMG. Both permission panels show the current bundle path; diagnostics/logs include other registered copies. A successful ScreenCaptureKit/Accessibility check confirms access for that running copy. Public APIs do not reveal which different copy owns a stale grant. For diagnosis, `log stream --predicate 'subsystem == "com.apple.TCC"' --info --debug` can show the `bundle_url` and code requirement that System Settings actually saved; do not infer the target from its displayed name alone.
+
+macOS may additionally ask to let Clarity bypass the system private window picker and directly access your screen. Choose **Allow** to use Clarity's display selector for PiP/streaming. This consent is separate from Accessibility; **Audio Recording Only** is also a different permission and cannot enable media-key handling.
 
 ## Safety
 

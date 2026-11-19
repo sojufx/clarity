@@ -73,6 +73,17 @@ struct DDCSettingsView: View {
                     else { Button("Retry key handling") { feature.retryMediaKeys() } }
                 }
                 Text(feature.keyStatus).font(.caption).foregroundStyle(.secondary)
+                if !feature.accessibilityGranted {
+                    Text("If Clarity is already enabled in System Settings → Privacy & Security → Accessibility, remove and re-add Clarity from its current location, turn access on, then click Relaunch.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(ClarityPermissionDiagnostics.duplicateGuidance).font(.caption).foregroundStyle(.secondary)
+                    Text("Running app:").font(.caption2).foregroundStyle(.secondary)
+                    Text(Bundle.main.bundlePath).font(.caption2).textSelection(.enabled)
+                    HStack {
+                        Button("Check Again") { feature.retryMediaKeys() }
+                        Button("Relaunch") { feature.relaunchForAccessibility() }
+                    }
+                }
             } header: { Text("Keyboard") }
             Section {
                 Toggle("Sync external brightness with the built-in display", isOn: $feature.syncBrightness)

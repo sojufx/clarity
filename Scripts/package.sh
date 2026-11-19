@@ -1,6 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Scripts/signing.sh
 
 UNIVERSAL=0
 if [[ $# -gt 0 ]]; then
@@ -101,8 +102,8 @@ sync
 hdiutil detach "$MOUNT_POINT"
 MOUNTED=0
 hdiutil convert "$WORK_DIR/readwrite.dmg" -format UDZO -o "$DMG"
+clarity_sign "$DMG"
 if [[ -n "${DEVELOPER_ID:-}" && -n "${NOTARY_PROFILE:-}" ]]; then
-  codesign --force --timestamp --sign "$DEVELOPER_ID" "$DMG"
   xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$DMG"
 fi

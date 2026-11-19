@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreGraphics
+import ScreenCaptureKit
 import SwiftUI
 
 /// Session and window ownership is main-thread only; capture callbacks never own windows.
@@ -21,6 +22,7 @@ final class StreamingFeature: DisplayFeature, ObservableObject {
     private var localEscape: Any?
     private var globalEscape: Any?
     private var running = false
+    private var permissionTask: Task<Bool, Never>?
     private let logger = Log.make("streaming")
 
     init(defaults: UserDefaults = .standard) {
@@ -62,22 +64,68 @@ final class StreamingFeature: DisplayFeature, ObservableObject {
         }
     }
 
-    func stop() { running = false; stopAll(); subscriptions.removeAll() }
-    func refreshPermission() { permissionGranted = CGPreflightScreenCaptureAccess() }
+    func stop() {
+        running = false; stopAll(); subscriptions.removeAll()
+        permissionTask?.cancel(); permissionTask = nil
+    }
+    func refreshPermission() {
+        Task { @MainActor [weak self] in _ = await self?.checkPermission() }
+    }
+
+    /// Preflight is diagnostic only. ScreenCaptureKit can succeed even when it is false.
+    @MainActor private func checkPermission() async -> Bool {
+        guard running else { return false }
+        if let permissionTask { return await permissionTask.value }
+        let task = Task { @MainActor [weak self] () -> Bool in
+            guard let self else { return false }
+            let preflight = CGPreflightScreenCaptureAccess()
+            self.logger.info("Permission identity: \(ClarityPermissionDiagnostics.summary, privacy: .public)")
+            do {
+                let content = try await SCShareableContent.current
+                guard !Task.isCancelled, self.running else { return false }
+                self.permissionGranted = true
+                if self.error == Self.permissionGuidance { self.error = nil }
+                self.logger.info("Capture permission: CGPreflight=\(preflight); SCShareableContent.current=success; displays=\(content.displays.count); bundle=\(Bundle.main.bundlePath, privacy: .public); pid=\(ProcessInfo.processInfo.processIdentifier)")
+                return true
+            } catch {
+                guard !Task.isCancelled, self.running else { return false }
+                // Enumeration failures other than user denial need not revoke a valid grant.
+                let denied = Self.isPermissionDenial(error)
+                self.permissionGranted = denied ? false : preflight
+                let nsError = error as NSError
+                self.logger.error("Capture permission: CGPreflight=\(preflight); SCShareableContent.current=failed; error=\(nsError.domain, privacy: .public)/\(nsError.code): \(nsError.localizedDescription, privacy: .public)")
+                return self.permissionGranted
+            }
+        }
+        permissionTask = task
+        let granted = await task.value
+        permissionTask = nil
+        return granted
+    }
+
+    static let permissionGuidance = "Allow Clarity in System Settings → Privacy & Security → Screen & System Audio Recording. If it is already on, remove and re-add Clarity from its current location, turn access on, then click Relaunch."
+
+    static func isPermissionDenial(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == SCStreamErrorDomain && error.code == SCStreamError.Code.userDeclined.rawValue
+    }
 
     func requestPermission() {
         permissionRequested = true
         defaults.set(true, forKey: "streaming.permissionRequested")
-        permissionGranted = CGRequestScreenCaptureAccess()
-        refreshPermission()
-        if !permissionGranted {
-            error = "Allow Clarity in System Settings → Privacy & Security → Screen Recording. If macOS asks, quit and reopen Clarity."
-        } else { error = nil }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let granted = await self.checkPermission()
+            guard self.running else { return }
+            self.error = granted ? nil : Self.permissionGuidance
+        }
     }
 
     func openScreenRecordingSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") { NSWorkspace.shared.open(url) }
     }
+
+    func relaunch() { ClarityRelaunch.perform() }
 
     // Small internal API for Automation; marshal calls from non-UI clients to main.
     func startPiP(sourceKey: String) {
@@ -115,9 +163,10 @@ final class StreamingFeature: DisplayFeature, ObservableObject {
             }
             destination = found
         }
-        refreshPermission()
-        if !permissionGranted { requestPermission() }
-        guard permissionGranted else { return } // Never cover a display while awaiting consent.
+        // The asynchronous SCShareableContent call in the session is authoritative.
+        // A destination window remains hidden until a complete video frame arrives.
+        permissionRequested = true
+        defaults.set(true, forKey: "streaming.permissionRequested")
         if let destinationKey {
             let peers = sessions.filter { $0.destinationKey != nil && $0.destinationKey != destinationKey }
             var frontier = [destinationKey]
@@ -133,6 +182,7 @@ final class StreamingFeature: DisplayFeature, ObservableObject {
         let session = StreamingSession(source: source, destination: destination, fps: defaultFPS,
             cursor: defaultCursor, onTop: defaultOnTop, defaults: defaults)
         session.onClose = { [weak self] id in self?.stopSession(id) }
+        session.onPermissionResult = { [weak self] granted in self?.permissionGranted = granted }
         session.onFailure = { [weak self] id, message in self?.report(message); self?.stopSession(id) }
         sessions.append(session)
         installEscapeMonitors()
@@ -182,6 +232,6 @@ final class StreamingFeature: DisplayFeature, ObservableObject {
     func settingsView() -> AnyView? { AnyView(StreamingSettings(feature: self)) }
     func diagnostics(for display: DisplayInfo) -> String {
         let active = sessions.filter { $0.sourceKey == display.persistentKey || $0.destinationKey == display.persistentKey }
-        return "Screen Recording \(permissionGranted ? "allowed" : "required"); \(active.count) sessions; ScreenCaptureKit → accelerated CALayer; own app excluded"
+        return "Screen Recording \(permissionGranted ? "allowed for this running copy" : "required for this running copy"); \(active.count) sessions; ScreenCaptureKit → accelerated CALayer; own app excluded; \(ClarityPermissionDiagnostics.summary)"
     }
 }

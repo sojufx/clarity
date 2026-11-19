@@ -30,6 +30,7 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
     var sleeping = false { didSet { refreshCapture() } }
     var onClose: ((UUID) -> Void)?
     var onFailure: ((UUID, String) -> Void)?
+    var onPermissionResult: ((Bool) -> Void)?
     private(set) var window: StreamingWindow!
     private(set) var videoView: StreamingVideoView!
     private var source: DisplayInfo
@@ -107,7 +108,7 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
         closed = true; revision += 1
         watchdog?.invalidate(); watchdog = nil
         captureTask?.cancel()
-        onClose = nil; onFailure = nil
+        onClose = nil; onFailure = nil; onPermissionResult = nil
         // Window cleanup is synchronous, including when startCapture has not returned yet.
         window.delegate = nil
         window.orderOut(nil)
@@ -165,7 +166,9 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
                 do { try await self.beginCapture(revision: target) }
                 catch {
                     if !self.closed && target == self.revision {
-                        self.onFailure?(self.id, "Could not capture \(self.sourceName): \(error.localizedDescription)")
+                        let denied = StreamingFeature.isPermissionDenial(error)
+                        if denied { self.onPermissionResult?(false) }
+                        self.onFailure?(self.id, denied ? StreamingFeature.permissionGuidance : "Could not capture \(self.sourceName): \(error.localizedDescription)")
                     }
                 }
                 if target == self.revision { break }
@@ -177,6 +180,8 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
         status = "Starting…"
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard !closed, target == revision else { return }
+        onPermissionResult?(true)
+        logger.debug("Session content access: CGPreflight=\(CGPreflightScreenCaptureAccess()); ScreenCaptureKit=success")
         guard let display = content.displays.first(where: { $0.displayID == source.id }) else {
             throw NSError(domain: "ClarityStreaming", code: 1, userInfo: [NSLocalizedDescriptionKey: "The source display is unavailable. Reopen capture after reconnecting it."])
         }
@@ -220,6 +225,7 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
             guard let self, !self.closed, target == self.revision else { return }
             self.watchdog?.invalidate(); self.watchdog = nil
             self.status = lowPower ? "Live · Low Power (≤30 fps)" : "Live"
+            self.logger.info("First complete video frame: \(self.isPiP ? "PiP" : "stream", privacy: .public); source=\(self.source.id); session=\(self.id.uuidString, privacy: .public)")
             if !self.presented {
                 self.presented = true
                 self.window.makeKeyAndOrderFront(nil)
@@ -254,7 +260,9 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.closed, self.stream === stream else { return }
-            self.onFailure?(self.id, "Capture stopped: \(error.localizedDescription)")
+            let denied = StreamingFeature.isPermissionDenial(error)
+            if denied { self.onPermissionResult?(false) }
+            self.onFailure?(self.id, denied ? StreamingFeature.permissionGuidance : "Capture stopped: \(error.localizedDescription)")
         }
     }
 

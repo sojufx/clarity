@@ -21,5 +21,6 @@
     <key>NSAppleScriptEnabled</key><true/>
     <key>OSAScriptingDefinition</key><string>Clarity.sdef</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSScreenCaptureUsageDescription</key><string>Clarity captures display video for Picture in Picture and streaming between your displays.</string>
 </dict>
 </plist>

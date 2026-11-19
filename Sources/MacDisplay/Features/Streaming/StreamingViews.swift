@@ -28,12 +28,19 @@ struct StreamingDisplayRow: View {
                 StreamingSessionSummary(feature: feature, session: session, compact: true)
             }
             if !feature.permissionGranted {
+                if feature.permissionRequested {
+                    Text("Already enabled? Check that it is this copy of Clarity. Remove and re-add it in System Settings, then relaunch.")
+                        .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     Text(feature.permissionRequested ? "Screen Recording not allowed" : "Screen Recording required")
                         .font(.caption2).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     Button("Open System Settings") { feature.openScreenRecordingSettings() }
                         .font(.caption2).buttonStyle(.link)
+                    if feature.permissionRequested {
+                        Button("Relaunch") { feature.relaunch() }.font(.caption2).buttonStyle(.link)
+                    }
                 }
             }
             if let error = feature.error {
@@ -190,12 +197,19 @@ struct StreamingSettings: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Label(feature.permissionGranted ? "Screen Recording allowed" : (feature.permissionRequested ? "Screen Recording not allowed" : "Screen Recording permission required"),
                               systemImage: feature.permissionGranted ? "checkmark.shield" : "lock.shield")
-                        Text("Clarity captures display video only. Its own windows are excluded to prevent recursive pictures. macOS may require reopening Clarity after you allow access.")
+                        Text("Clarity captures display video only. Its own windows are excluded to prevent recursive pictures. Allow macOS alerts about direct screen access instead of the system picker. macOS may require reopening Clarity after you allow access.")
                             .font(.caption).foregroundStyle(.secondary)
+                        if !feature.permissionGranted {
+                            Text(StreamingFeature.permissionGuidance).font(.caption).foregroundStyle(.secondary)
+                            Text(ClarityPermissionDiagnostics.duplicateGuidance).font(.caption).foregroundStyle(.secondary)
+                            Text("Running app:").font(.caption2).foregroundStyle(.secondary)
+                            Text(Bundle.main.bundlePath).font(.caption2).textSelection(.enabled)
+                        }
                         HStack {
                             if !feature.permissionGranted { Button("Request Access") { feature.requestPermission() } }
                             Button("Open System Settings") { feature.openScreenRecordingSettings() }
                             Button("Check Again") { feature.refreshPermission() }
+                            if !feature.permissionGranted { Button("Relaunch") { feature.relaunch() } }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
                 }
