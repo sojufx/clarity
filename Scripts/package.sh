@@ -32,7 +32,7 @@ APP="$WORK_DIR/Clarity.app"
 mkdir -p dist
 MACDISPLAY_APP_PATH="$APP" MACDISPLAY_VERSION="$VERSION" \
   MACDISPLAY_BUILD_VERSION="$BUILD_VERSION" MACDISPLAY_UNIVERSAL="$UNIVERSAL" \
-  Scripts/build-app.sh release .build-pkg
+  Scripts/build-app.sh release "${MACDISPLAY_PACKAGE_BUILD_PATH:-.build-pkg}"
 
 [[ -x "$APP/Contents/MacOS/clarity-cli" ]] || { echo "Bundled CLI missing" >&2; exit 1; }
 

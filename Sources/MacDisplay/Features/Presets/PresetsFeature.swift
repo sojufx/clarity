@@ -3,7 +3,7 @@ import Combine
 import CoreGraphics
 import SwiftUI
 
-struct PresetDisplay: Codable {
+struct PresetDisplay: Codable, Equatable {
     var key: String
     var name: String
     var x: Double
@@ -21,6 +21,9 @@ struct PresetDisplay: Codable {
     var extraDimEnabled: Bool?
     var xdrEnabled: Bool?
     var xdrBoost: Double?
+    // Some macOS versions expose an online Clarity screen without mode APIs.
+    // Capture its observable geometry, but never invent a switchable timing.
+    var systemManagedMode: Bool?
 }
 
 struct DisplayPreset: Codable, Identifiable {
@@ -33,7 +36,7 @@ struct DisplayPreset: Codable, Identifiable {
     var displayKeys: Set<String> { Set(displays.map(\.key)) }
 }
 
-struct ProfileDisplayOverride: Codable, Identifiable {
+struct ProfileDisplayOverride: Codable, Identifiable, Equatable {
     var key: String
     var name: String
     var brightness: Double?
@@ -44,7 +47,7 @@ struct ProfileDisplayOverride: Codable, Identifiable {
     var id: String { key }
 }
 
-struct AppDisplayProfile: Codable, Identifiable {
+struct AppDisplayProfile: Codable, Identifiable, Equatable {
     var id = UUID()
     var bundleID: String
     var name: String
@@ -86,6 +89,9 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     private var applied: [PresetDisplay] = []
     private var appliedChanges: [String: Date] = [:]
     private var currentProfileID: UUID?
+    private var currentProfile: AppDisplayProfile?
+    private var profileLayoutSnapshot: [PresetDisplay] = []
+    private var activationGeneration = UUID()
     private var revertActiveProfile = false
     private var profileLayout = false
     private var started = false
@@ -120,23 +126,30 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         started = false
         activation?.cancel(); automatic?.cancel()
         shortcuts = nil
-        if let token = activeToken { context?.feature(ResolutionFeature.self)?.cancelPresetChange(token) }
+        if let token = activeToken {
+            // Other features stop synchronously after us; restore controls while
+            // DDC/XDR are still running, then let the serialized topology undo finish.
+            if let recovery { applyControls(recovery.displays) }
+            context?.feature(ResolutionFeature.self)?.cancelPresetChange(token)
+        }
         if !applying { leaveProfile() }
         observers.removeAll()
     }
 
     func listPresets() -> [String] { presets.map(\.name) }
 
-    func saveCurrentPreset(named name: String) {
+    @discardableResult
+    func saveCurrentPreset(named name: String) -> Bool {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        guard !applying, recovery == nil else { message = "Finish the current display change before saving."; return }
+        guard !name.isEmpty else { message = "Enter a preset name."; return false }
+        guard !applying, recovery == nil else { message = "Finish the current display change before saving."; return false }
         let captured = snapshot()
-        guard !captured.isEmpty else { message = "No stable displays are available to save."; return }
+        guard !captured.isEmpty else { message = "No stable displays are available to save."; return false }
         if let index = presets.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
             presets[index].displays = captured
         } else { presets.append(DisplayPreset(name: name, displays: captured)) }
         message = "Saved “\(name)”."
+        return true
     }
 
     func updatePreset(_ id: UUID) {
@@ -151,12 +164,14 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         presets[index].name = name
     }
 
-    func applyPreset(named name: String) {
-        guard let preset = presets.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { message = "Preset not found."; return }
-        apply(preset.displays, layout: true)
+    @discardableResult
+    func applyPreset(named name: String) -> Bool {
+        guard let preset = presets.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { message = "Preset not found."; return false }
+        return apply(preset.displays, layout: true)
     }
 
     func setProfilesEnabled(_ enabled: Bool) {
+        activation?.cancel(); activationGeneration = UUID()
         profilesEnabled = enabled
         if !enabled { leaveProfile() }
         else { scheduleActivation(NSWorkspace.shared.frontmostApplication?.bundleIdentifier) }
@@ -173,32 +188,37 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         let ddc = context.feature(DDCFeature.self)
         let xdr = context.feature(XDRFeature.self)
         let virtual = context.feature(VirtualDisplayFeature.self)
-        return all.filter { $0.identityIsStable && !$0.isVirtual }.map { display in
+        return all.filter { presetEligible($0) }.map { display in
             let state = ddc?.states[display.id]
             let source = virtual?.presetSource(for: display) ?? display.id
             let bounds = CGDisplayBounds(source)
             let mode = CGDisplayCopyDisplayMode(source)
             let mirrorID = CGDisplayMirrorsDisplay(display.id)
             return PresetDisplay(key: display.persistentKey, name: display.name, x: bounds.minX,
-                y: bounds.minY, main: CGDisplayIsMain(source) != 0, width: mode?.width ?? display.logicalWidth,
-                height: mode?.height ?? display.logicalHeight, pixelWidth: mode?.pixelWidth ?? display.pixelWidth,
-                pixelHeight: mode?.pixelHeight ?? display.pixelHeight, refresh: mode?.refreshRate ?? display.refreshRate,
-                mirrorKey: all.first(where: { $0.id == mirrorID && $0.identityIsStable && !$0.isVirtual })?.persistentKey,
+                y: bounds.minY, main: CGDisplayIsMain(source) != 0, width: mode?.width ?? Int(bounds.width),
+                height: mode?.height ?? Int(bounds.height), pixelWidth: mode?.pixelWidth ?? CGDisplayPixelsWide(source),
+                pixelHeight: mode?.pixelHeight ?? CGDisplayPixelsHigh(source), refresh: mode?.refreshRate ?? display.refreshRate,
+                mirrorKey: all.first(where: { $0.id == mirrorID && presetEligible($0) })?.persistentKey,
                 virtualHiDPI: virtual?.isEnabled(for: display) ?? false,
                 brightness: state.flatMap { $0.probing ? nil : ($0.hasHardwareBrightness ? $0.brightness : $0.softwareBrightness) },
                 extraDim: state?.extraDim, extraDimEnabled: state?.allowExtraDim,
                 xdrEnabled: xdr?.capable(display) == true ? xdr?.enabled(display) : nil,
-                xdrBoost: xdr?.capable(display) == true ? xdr?.boost(display) : nil)
+                xdrBoost: xdr?.capable(display) == true ? xdr?.boost(display) : nil,
+                systemManagedMode: mode == nil ? true : nil)
         }
     }
 
+    private func presetEligible(_ display: DisplayInfo) -> Bool {
+        display.identityIsStable && (!display.isVirtual || context?.feature(VirtualDisplayFeature.self)?.presetIncludes(display) == true)
+    }
+
     private func display(_ key: String) -> DisplayInfo? {
-        let matches = context?.displays.displays.filter { $0.identityIsStable && !$0.isVirtual && $0.persistentKey == key } ?? []
+        let matches = context?.displays.displays.filter { presetEligible($0) && $0.persistentKey == key } ?? []
         return matches.count == 1 ? matches.first : nil
     }
 
-    private func layoutDiffers(_ settings: [PresetDisplay]) -> Bool {
-        let now = snapshot()
+    private func layoutDiffers(_ settings: [PresetDisplay], from baseline: [PresetDisplay]? = nil) -> Bool {
+        let now = baseline ?? snapshot()
         return settings.contains { setting in
             guard let current = now.first(where: { $0.key == setting.key }) else { return false }
             return current.x != setting.x || current.y != setting.y || current.main != setting.main ||
@@ -208,17 +228,19 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         }
     }
 
-    private func apply(_ settings: [PresetDisplay], layout: Bool, completion: @escaping (Bool) -> Void = { _ in }) {
-        guard !applying, recovery == nil, let context else { message = "A display change or recovery is already in progress."; completion(false); return }
+    @discardableResult
+    private func apply(_ settings: [PresetDisplay], layout: Bool, profileChange: Bool = false, completion: @escaping (Bool) -> Void = { _ in }) -> Bool {
+        guard !applying, recovery == nil, let context else { message = "A display change or recovery is already in progress."; completion(false); return false }
         let skipped = settings.filter { display($0.key) == nil }.map(\.name)
         let present = settings.filter { display($0.key) != nil }
-        guard !present.isEmpty else { message = "Skipped: \(skipped.joined(separator: ", ")). No saved displays are present."; completion(false); return }
+        guard !present.isEmpty else { message = "Skipped: \(skipped.joined(separator: ", ")). No saved displays are present."; completion(false); return false }
         let suffix = skipped.isEmpty ? "" : " Skipped: \(skipped.joined(separator: ", "))."
         guard layout && layoutDiffers(present) else {
-            applyControls(present)
-            message = "Applied display controls.\(suffix)"; completion(true); return
+            applyControls(present, recordProfileChanges: profileChange)
+            if profileChange { profileLayoutSnapshot = snapshot() }
+            message = "Applied display controls.\(suffix)"; completion(true); return true
         }
-        guard let resolution = context.feature(ResolutionFeature.self) else { completion(false); return }
+        guard let resolution = context.feature(ResolutionFeature.self) else { message = "Resolution feature unavailable."; completion(false); return false }
         let saved = PresetRecovery(displays: snapshot(), virtualConfigurations: context.feature(VirtualDisplayFeature.self)?.configurations ?? [])
         guard let token = resolution.beginPresetChange(undo: { [weak self] done in
             guard let self else { done(false); return }
@@ -231,7 +253,7 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
             else if self.recovery == nil { self.message = "Restored the previous display configuration.\(suffix)" }
             completion(kept)
             if self.started { self.scheduleActivation(NSWorkspace.shared.frontmostApplication?.bundleIdentifier) }
-        }) else { message = "Finish the pending resolution change or recovery first."; completion(false); return }
+        }) else { message = "Finish the pending resolution change or recovery first."; completion(false); return false }
         recovery = saved
         persist(saved, key: "presets.recovery") // Before virtual screens or WindowServer mutations.
         applying = true; activeToken = token
@@ -239,13 +261,15 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         configure(present, restoring: false, token: token, ticket: ticket) { [weak self] success in
             guard let self, resolution.presetChangeIsActive(token) else { return }
             if success {
-                self.applyControls(present)
+                self.applyControls(present, recordProfileChanges: profileChange)
+                if profileChange { self.profileLayoutSnapshot = self.snapshot() }
                 self.message = "Review the display preset, then Keep within 15 seconds.\(suffix)"
                 resolution.finishPresetChange(token, changed: true)
             } else {
                 resolution.cancelPresetChange(token)
             }
         }
+        return true
     }
 
     private func clearRecovery() {
@@ -312,6 +336,22 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
                         guard let physical = self.display(setting.key) else { continue }
                         let sourceID = context.feature(VirtualDisplayFeature.self)?.presetSource(for: physical) ?? physical.id
                         guard sources.insert(sourceID).inserted, let source = context.displays.display(sourceID) else { continue }
+                        if setting.systemManagedMode == true {
+                            // This is an unchanged, system-managed virtual timing, not
+                            // a modeset. Layout/control changes still share confirmation.
+                            let bounds = CGDisplayBounds(sourceID)
+                            let virtual = context.feature(VirtualDisplayFeature.self)
+                            let owned = virtual?.presetIncludes(source) == true ||
+                                (setting.virtualHiDPI && virtual?.presetSource(for: physical) == sourceID)
+                            guard source.isVirtual, owned,
+                                  Int(bounds.width) == setting.width, Int(bounds.height) == setting.height,
+                                  CGDisplayPixelsWide(sourceID) == setting.pixelWidth,
+                                  CGDisplayPixelsHigh(sourceID) == setting.pixelHeight else {
+                                self.message = "The system-managed virtual mode no longer matches the preset."
+                                completion(false); return
+                            }
+                            continue
+                        }
                         requests.append(.init(display: source, width: setting.width, height: setting.height,
                             pixelWidth: setting.pixelWidth, pixelHeight: setting.pixelHeight, refresh: setting.refresh))
                     }
@@ -375,15 +415,17 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         context.displays.refresh()
         var origins: [CGDirectDisplayID: CGPoint] = [:]
         let virtual = context.feature(VirtualDisplayFeature.self)
-        // Include unsaved displays when translating the new main display to (0,0).
-        for item in context.displays.displays where CGDisplayMirrorsDisplay(item.id) == 0 { origins[item.id] = CGDisplayBounds(item.id).origin }
+        for item in context.displays.displays where CGDisplayMirrorsDisplay(item.id) == 0 {
+            origins[item.id] = CGDisplayBounds(item.id).origin
+        }
+        var desired: [CGDirectDisplayID: CGPoint] = [:]
         for setting in settings where setting.mirrorKey == nil {
             guard let physical = display(setting.key) else { continue }
-            origins[virtual?.presetSource(for: physical) ?? physical.id] = CGPoint(x: setting.x, y: setting.y)
+            desired[virtual?.presetSource(for: physical) ?? physical.id] = CGPoint(x: setting.x, y: setting.y)
         }
         let main = settings.first { $0.main && $0.mirrorKey == nil && display($0.key) != nil }
-        let shift = main.map { CGPoint(x: $0.x, y: $0.y) } ?? .zero
-        origins = origins.mapValues { CGPoint(x: $0.x - shift.x, y: $0.y - shift.y) }
+            .flatMap { display($0.key) }.map { virtual?.presetSource(for: $0) ?? $0.id }
+        origins = Self.arrangementOrigins(current: origins, desired: desired, main: main)
         guard origins.values.allSatisfy({ $0.x.isFinite && $0.y.isFinite && abs($0.x) < Double(Int32.max) && abs($0.y) < Double(Int32.max) }) else { completion(false); return }
         let changes = origins.filter { CGDisplayBounds($0.key).origin != $0.value }
         guard !changes.isEmpty else { completion(true); return }
@@ -402,18 +444,34 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         }) { [weak self] result in self?.context?.displays.refresh(); completion(result == .success) }
     }
 
-    private func applyControls(_ settings: [PresetDisplay], onlyUnchanged: Bool = false) {
+    /// Preserve unsaved screens relative to the chosen main, while saved screens
+    /// use the preset's coordinate system. A missing saved main keeps the current one.
+    static func arrangementOrigins(current: [CGDirectDisplayID: CGPoint], desired: [CGDirectDisplayID: CGPoint],
+                                   main: CGDirectDisplayID?) -> [CGDirectDisplayID: CGPoint] {
+        let savedShift = main.flatMap { desired[$0] } ?? .zero
+        let currentShift = main.flatMap { current[$0] } ?? .zero
+        var origins = current.mapValues { CGPoint(x: $0.x - currentShift.x, y: $0.y - currentShift.y) }
+        for (id, origin) in desired {
+            origins[id] = CGPoint(x: origin.x - savedShift.x, y: origin.y - savedShift.y)
+        }
+        return origins
+    }
+
+    private func applyControls(_ settings: [PresetDisplay], onlyUnchanged: Bool = false, recordProfileChanges: Bool = false) {
         guard let context else { return }
         let ddc = context.feature(DDCFeature.self)
         let xdr = context.feature(XDRFeature.self)
-        for setting in settings {
+        // Apply the sync master first, then restore each saved external value.
+        let ordered = settings.sorted { display($0.key)?.isBuiltin == true && display($1.key)?.isBuiltin != true }
+        for setting in ordered {
             guard let display = display(setting.key) else { continue }
             let lastApplied = applied.first { $0.key == setting.key }
             if let state = ddc?.states[display.id], !state.probing {
-                if let value = setting.brightness, !(display.isBuiltin && ddc?.syncBrightness == true),
-                   !onlyUnchanged || (appliedChanges[setting.key] != nil && state.lastBrightnessChange == appliedChanges[setting.key]) {
+                if let value = setting.brightness,
+                   !onlyUnchanged || (appliedChanges[setting.key] != nil && state.lastBrightnessChange == appliedChanges[setting.key] &&
+                       lastApplied?.brightness.map { abs((state.hasHardwareBrightness ? state.brightness : state.softwareBrightness) - $0) < 0.002 } == true) {
                     ddc?.setBrightness(value, state: state)
-                    if !onlyUnchanged { appliedChanges[setting.key] = state.lastBrightnessChange }
+                    if recordProfileChanges { appliedChanges[setting.key] = state.lastBrightnessChange }
                 }
                 if let value = setting.extraDimEnabled, !onlyUnchanged || (lastApplied?.extraDimEnabled != nil && state.allowExtraDim == lastApplied?.extraDimEnabled) {
                     ddc?.enableExtraDim(value, state: state)
@@ -430,7 +488,7 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     }
 
     private func displaysChanged() {
-        displays = context?.displays.displays.filter { !$0.isVirtual && $0.identityIsStable } ?? []
+        displays = context?.displays.displays.filter { presetEligible($0) } ?? []
         automatic?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.started else { return }
@@ -456,8 +514,14 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     }
 
     private func scheduleActivation(_ bundleID: String?) {
+        // The confirmation/settings window must not displace the app owning a profile.
+        if bundleID == Bundle.main.bundleIdentifier { return }
         activation?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.activate(bundleID) }
+        let ticket = UUID(); activationGeneration = ticket
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activationGeneration == ticket else { return }
+            self.activate(bundleID)
+        }
         activation = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
@@ -465,11 +529,13 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     private func activate(_ bundleID: String?) {
         guard started, !applying, !recovering, recovery == nil else { return }
         let profile = profilesEnabled ? profiles.first { $0.bundleID == bundleID } : nil
-        if profile?.id == currentProfileID { return }
+        if profile == currentProfile { return }
+        let ticket = activationGeneration
         leaveProfile { [weak self] in
-            guard let self, let profile, self.started else { return }
+            guard let self, let profile, self.started, self.profilesEnabled, self.activationGeneration == ticket else { return }
             self.previous = self.snapshot()
             self.currentProfileID = profile.id
+            self.currentProfile = profile
             self.revertActiveProfile = profile.revert
             self.activeProfile = profile.name
             let preset = self.presets.first { $0.id == profile.presetID }
@@ -477,6 +543,12 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
                 var item = item
                 item.brightness = nil; item.extraDim = nil; item.extraDimEnabled = nil; item.xdrEnabled = nil; item.xdrBoost = nil
                 return item
+            }
+            // Overrides may target a connected display omitted from the selected preset.
+            for item in self.previous where !targets.contains(where: { $0.key == item.key }) {
+                var item = item
+                item.brightness = nil; item.extraDim = nil; item.extraDimEnabled = nil; item.xdrEnabled = nil; item.xdrBoost = nil
+                targets.append(item)
             }
             for override in profile.overrides ?? [] {
                 guard let index = targets.firstIndex(where: { $0.key == override.key }) else { continue }
@@ -489,8 +561,9 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
             self.appliedChanges = [:]
             self.applied = targets
             self.profileLayout = profile.allowResolutionChanges == true && preset != nil
-            self.apply(targets, layout: self.profileLayout) { [weak self] kept in
-                if !kept { self?.profileLayout = false }
+            self.apply(targets, layout: self.profileLayout, profileChange: true) { [weak self] kept in
+                guard let self else { return }
+                if !kept { self.profileLayout = false }
             }
         }
     }
@@ -498,10 +571,10 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     private func leaveProfile(completion: @escaping () -> Void = {}) {
         guard currentProfileID != nil else { completion(); return }
         let old = previous
-        let restoreLayout = profileLayout && revertActiveProfile
+        let restoreLayout = profileLayout && revertActiveProfile && !profileLayoutSnapshot.isEmpty && !layoutDiffers(profileLayoutSnapshot)
         if revertActiveProfile { applyControls(old, onlyUnchanged: true) }
         previous = []; applied = []; appliedChanges = [:]
-        currentProfileID = nil; revertActiveProfile = false; activeProfile = nil; profileLayout = false
+        currentProfileID = nil; currentProfile = nil; profileLayoutSnapshot = []; revertActiveProfile = false; activeProfile = nil; profileLayout = false
         if restoreLayout && started {
             // The returning layout uses the same confirmation and rollback policy.
             var layoutOnly = old
@@ -519,10 +592,19 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     }
 
     private func registerShortcuts() {
+        shortcuts = nil // Release Carbon registrations before registering the replacement.
         shortcuts = PresetHotKeys(presets: presets, activate: { [weak self] id in
             guard let self, let preset = self.presets.first(where: { $0.id == id }) else { return }
             self.applyPreset(named: preset.name)
         }, report: { [weak self] in self?.message = $0 })
+    }
+
+    func supportsProfileBrightness(_ display: DisplayInfo) -> Bool {
+        context?.feature(DDCFeature.self)?.states[display.id] != nil
+    }
+
+    func supportsProfileXDR(_ display: DisplayInfo) -> Bool {
+        context?.feature(XDRFeature.self)?.capable(display) == true
     }
 
     func globalMenuSection() -> AnyView? { AnyView(PresetsMenu(feature: self)) }

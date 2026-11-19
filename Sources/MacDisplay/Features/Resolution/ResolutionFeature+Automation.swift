@@ -2,7 +2,6 @@ import Foundation
 import CoreGraphics
 import IOKit.graphics
 import ClarityAutomationProtocol
-import IOKit.graphics
 
 /// Reuses the Resolution feature's shared reservation, safety filter, durable
 /// recovery journal, verification, quarantine and Keep/Revert UI. Automation

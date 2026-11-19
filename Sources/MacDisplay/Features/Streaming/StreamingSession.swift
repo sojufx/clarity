@@ -91,10 +91,13 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
 
     func bringForward() {
         guard !closed else { return }
-        window.deminiaturize(nil)
         NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        // A destination must never become a black cover while capture is starting.
+        if isPiP || presented {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        }
         refreshCapture()
     }
 
@@ -149,7 +152,9 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
                 guard !self.closed else { break }
                 if target != self.revision { continue }
                 self.watchdog?.invalidate(); self.watchdog = nil
-                self.output?.invalidate(); self.output = nil
+                // Retain the last GPU frame while changing capture configuration.
+                self.output?.invalidate(removeImage: false); self.output = nil
+                if self.wantsCapture { self.armWatchdog() }
                 if let old = self.stream {
                     self.stream = nil
                     try? await old.stopCapture()
@@ -231,16 +236,19 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
             if stream === newStream { stream = nil; output = nil }
             return
         }
-        if status == "Starting…" { armWatchdog(revision: target) }
     }
 
-    private func armWatchdog(revision target: Int) {
-        watchdog = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
+    private func armWatchdog() {
+        // Include shareable-content lookup, stopping an old stream, and startCapture.
+        // A stalled async call must time out even if options changed in the meantime.
+        let timer = Timer(timeInterval: 12, repeats: false) { [weak self] timer in
             DispatchQueue.main.async {
-                guard let self, !self.closed, self.revision == target else { return }
+                guard let self, !self.closed, self.watchdog === timer else { return }
                 self.onFailure?(self.id, "No video frames arrived from \(self.sourceName). Capture was stopped. Check Screen Recording permission and try again.")
             }
         }
+        watchdog = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -252,7 +260,8 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
 
     private func applyWindowOptions() {
         guard window != nil, !closed else { return }
-        window.level = isPiP ? (alwaysOnTop ? .floating : .normal) : NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 1)
+        // Leave the system menu bar (and Clarity's Stop menu) reachable.
+        window.level = isPiP ? (alwaysOnTop ? .floating : .normal) : .floating
         window.alphaValue = isPiP ? min(1, max(0.15, opacity)) : 1
         window.ignoresMouseEvents = isPiP && clickThrough
         if isPiP {

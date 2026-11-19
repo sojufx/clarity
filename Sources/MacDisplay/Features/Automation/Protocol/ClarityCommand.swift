@@ -12,14 +12,19 @@ public struct ClarityCommand: Codable {
     public init(action: Action, display: String = "main", verb: String? = nil, value: String? = nil, options: [String: String] = [:]) {
         self.action = action; self.display = display; self.verb = verb; self.value = value; self.options = options
     }
-    public var changesLayout: Bool { [.resolution, .hidpi, .virtual, .main].contains(action) || (action == .preset && verb != "list") }
+    public var changesLayout: Bool {
+        // Profiles can apply or restore a layout indirectly. Read-only lists and
+        // saving a preset do not need URL approval.
+        [.resolution, .hidpi, .main, .profiles].contains(action) ||
+            (action == .virtual && verb != "list") || (action == .preset && verb == "apply")
+    }
 
     public static func parse(_ arguments: [String]) throws -> Self {
         var words = arguments, options: [String: String] = [:], positional: [String] = []
         while !words.isEmpty {
             let word = words.removeFirst()
             if word.hasPrefix("--") {
-                let parts = word.dropFirst(2).split(separator: "=", maxSplits: 1).map(String.init)
+                let parts = word.dropFirst(2).split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
                 let name = parts[0]
                 guard ["display", "name", "width", "height", "refresh", "destination", "hidpi", "no-confirm", "json"].contains(name), options[name] == nil else {
                     throw CommandError("Unknown or duplicate option: --\(name)")
@@ -52,6 +57,7 @@ public struct ClarityCommand: Codable {
     /// Validate on the app as well: IPC callers are not required to use our CLI parser.
     public func validate() throws {
         guard !display.isEmpty, display.utf8.count <= 512 else { throw CommandError("Invalid display selector") }
+        guard value.map({ !$0.isEmpty && $0.utf8.count <= 512 }) ?? true else { throw CommandError("Invalid command value") }
         let allowed: Set<String>
         switch action {
         case .resolution: allowed = ["hidpi", "refresh", "no-confirm"]
@@ -68,11 +74,14 @@ public struct ClarityCommand: Codable {
             guard ["list", "apply", "save"].contains(verb ?? ""), (verb == "list" ? value == nil : value?.isEmpty == false) else { throw CommandError("Use preset list|apply NAME|save NAME") }
         case .virtual:
             guard ["create", "remove", "list"].contains(verb ?? ""), (verb == "remove" ? value != nil : value == nil) else { throw CommandError("Use virtual list|create --name NAME --width W --height H|remove UUID") }
+            guard verb == "create" || options.isEmpty else { throw CommandError("Virtual-screen options require create") }
         case .pip, .stream:
             guard ["start", "stop"].contains(verb ?? ""), value == nil else { throw CommandError("Use \(action.rawValue) start|stop") }
             if action == .stream && verb == "start" && options["destination"] == nil { throw CommandError("Stream requires --destination DISPLAY") }
+            guard verb == "start" || options.isEmpty else { throw CommandError("Stop takes no destination") }
         case .resolution:
-            guard verb == nil, let value, value.split(separator: "x").count == 2 else { throw CommandError("Use resolution WIDTHxHEIGHT [--hidpi] [--refresh HZ] [--no-confirm]") }
+            let dimensions = value?.split(separator: "x", omittingEmptySubsequences: false) ?? []
+            guard verb == nil, dimensions.count == 2, dimensions.allSatisfy({ Int($0).map { $0 > 0 } ?? false }) else { throw CommandError("Use resolution WIDTHxHEIGHT [--hidpi] [--refresh HZ] [--no-confirm]") }
         default:
             guard verb == nil || verb == "get" || verb == "set", !(verb == "get" && value != nil), !(verb == "set" && value == nil) else { throw CommandError("Use \(action.rawValue) [get|set VALUE]") }
             if [.hidpi, .profiles].contains(action) && value == nil { throw CommandError("Use \(action.rawValue) on|off") }

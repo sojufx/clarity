@@ -57,11 +57,14 @@ final class AutomationServer {
                             do {
                                 try AutomationSocket.verifyPeer(client)
                                 let command = try AutomationSocket.receive(ClarityCommand.self, from: client)
+                                let deadline = DispatchTime.now() + 22
                                 DispatchQueue.main.async { [weak self] in
-                                    guard let self, !self.isStopped else { done.signal(); return }
+                                    // A modal UI can delay main-queue work. Never execute
+                                    // a queued write after its caller already timed out.
+                                    guard let self, !self.isStopped, DispatchTime.now() < deadline else { done.signal(); return }
                                     handler(command) { value in replyLock.lock(); reply = value; replyLock.unlock(); done.signal() }
                                 }
-                                if done.wait(timeout: .now() + 22) == .timedOut { throw CommandError("App command timed out") }
+                                if done.wait(timeout: deadline) == .timedOut { throw CommandError("App command timed out") }
                                 replyLock.lock(); let response = reply ?? ClarityReply(error: "App stopping"); replyLock.unlock()
                                 try AutomationSocket.send(response, to: client)
                             } catch { try? AutomationSocket.send(ClarityReply(error: error.localizedDescription), to: client) }

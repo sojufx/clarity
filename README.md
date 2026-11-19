@@ -62,7 +62,9 @@ Display selectors accept an ID, persistent key from `list`, case-insensitive nam
 
 Resolution requests use the Resolution feature's safe transaction path and revert after 15 seconds unless **Keep** is clicked. `--no-confirm` explicitly keeps a safe, verified mode without the countdown. Automation never enables unsafe/private-only external timings or bypasses quarantined modes, even if unsafe modes are visible in Settings. Leaving off `--refresh` prefers the current refresh rate; `--refresh 0` selects variable/system refresh modes. HiDPI linked virtual screens are available only for supported external displays; use `resolution … --hidpi` for the built-in panel.
 
-The CLI launches the installed app with `open -b app.clarity.display` when needed. Open your current Clarity.app once after installing or rebuilding so Launch Services can find it. It uses a length-prefixed JSON Unix socket in `~/Library/Application Support/Clarity/`, with a user-only directory/socket, peer UID validation, bounded messages, and timeouts. Output is JSON, including the readable default; `--json` also makes command errors machine-readable. Exit codes are 0 for success, 1 for command failure, 2 for usage errors, and 3 for launch/transport failure. Commands are sent once; writes are not retried after an uncertain reply.
+The bundled CLI (including installed symlinks) launches its enclosing Clarity.app when needed; a standalone copy falls back to `open -b app.clarity.display`. Open the app once so Launch Services can find standalone copies. It uses a length-prefixed JSON Unix socket in `~/Library/Application Support/Clarity/`, with a user-only directory/socket, peer UID validation, bounded messages, and timeouts. Launch requests time out after 10 seconds, readiness after 12 seconds, app commands after 22 seconds, and each complete socket frame after 25 seconds. Output is JSON, including the readable default; `--json` also makes usage, command, and launch/transport errors machine-readable. Exit codes are 0 for success, 1 for command failure, 2 for usage errors, and 3 for launch/transport failure. Commands are sent once; writes are not retried after an uncertain reply.
+
+Run `Scripts/test-automation.sh` for CLT-only parser and socket regression checks without display changes. Packaging includes the CLI and scripting dictionary in the styled DMG; `MACDISPLAY_PACKAGE_BUILD_PATH=.build-auto-package Scripts/package.sh` selects an isolated release build directory.
 
 ### URLs, Raycast and Alfred
 
@@ -73,7 +75,7 @@ open 'clarity://preset/apply?name=Desk'
 open 'clarity://resolution?display=builtin&value=1440x900&hidpi=true'
 ```
 
-URL query values must be percent-encoded. URLs that change display layout, modes, virtual screens or apply a preset require an in-app **Allow** prompt, and resolution changes still get Keep/Revert. URLs cannot pass `no-confirm`. Disable all URL automation in **Settings → Automation**. Malformed URLs are rejected and recorded in the recent command log. CLI and AppleScript remain available when URLs are disabled.
+URL query values must be percent-encoded. URLs that change display layout, modes, virtual screens, apply a preset, or toggle profiles require an in-app **Allow** prompt, and resolution changes still get Keep/Revert. URLs cannot pass `no-confirm`. Disable all URL automation in **Settings → Automation**. Malformed URLs are rejected and recorded in the recent command log. CLI and AppleScript remain available when URLs are disabled.
 
 In Raycast, make a Script Command that invokes `~/.local/bin/clarity brightness +5 --display cursor` (or `/usr/local/bin/clarity`). In Alfred, use a **Run Script** workflow with the same command, or an **Open URL** action with one of the URLs above. Quote display names and preset names when embedding them in shell scripts; do not evaluate untrusted workflow input as shell code.
 

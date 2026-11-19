@@ -74,9 +74,9 @@ final class StreamingFrameOutput: NSObject, SCStreamOutput {
     private var receivedFrame = false
     init(view: StreamingVideoView) { self.view = view }
 
-    func invalidate() {
+    func invalidate(removeImage: Bool = true) {
         lock.lock(); valid = false; pending = nil; lock.unlock()
-        view?.videoLayer.flushAndRemoveImage()
+        if removeImage { view?.videoLayer.flushAndRemoveImage() }
         onFirstFrame = nil
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {

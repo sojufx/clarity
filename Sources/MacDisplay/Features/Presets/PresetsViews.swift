@@ -112,6 +112,7 @@ struct PresetsSettings: View {
     }
     private func description(_ item: PresetDisplay) -> String {
         var parts = ["\(item.name): \(item.width)×\(item.height)\(item.pixelWidth > item.width ? " HiDPI" : "")"]
+        if item.systemManagedMode == true { parts.append("System-managed mode") }
         if item.refresh > 0 { parts.append(String(format: "%g Hz", item.refresh)) }
         parts.append("(\(Int(item.x)), \(Int(item.y)))" + (item.main ? " · Main" : ""))
         if item.virtualHiDPI { parts.append("Clarity HiDPI") }
@@ -152,7 +153,7 @@ private struct ProfileEditor: View {
                     Text("Revert unchanged controls and layout").tag(true)
                     Text("Keep changes").tag(false)
                 }
-                ForEach(feature.displays) { display in
+                ForEach(feature.displays.filter { feature.supportsProfileBrightness($0) || feature.supportsProfileXDR($0) }) { display in
                     ProfileDisplayEditor(feature: feature, profileID: profileID, display: display)
                 }
             }.padding(.vertical, 4)
@@ -178,13 +179,15 @@ private struct ProfileDisplayEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(display.name).font(.subheadline)
-            control("Brightness", key: \.brightness, initial: 0.65, range: 0...1)
-            Toggle("Override software dim", isOn: optionalEnabled(\.extraDimEnabled, initial: false))
-            if override.extraDimEnabled != nil {
-                Toggle("Enable software dim", isOn: Binding(get: { override.extraDimEnabled ?? false }, set: { value in update { $0.extraDimEnabled = value } }))
-                Slider(value: Binding(get: { override.extraDim ?? 0 }, set: { value in update { $0.extraDim = value } }), in: 0...0.9)
+            if feature.supportsProfileBrightness(display) {
+                control("Brightness", key: \.brightness, initial: 0.65, range: 0...1)
+                Toggle("Override software dim", isOn: optionalEnabled(\.extraDimEnabled, initial: false))
+                if override.extraDimEnabled != nil {
+                    Toggle("Enable software dim", isOn: Binding(get: { override.extraDimEnabled ?? false }, set: { value in update { $0.extraDimEnabled = value } }))
+                    Slider(value: Binding(get: { override.extraDim ?? 0 }, set: { value in update { $0.extraDim = value } }), in: 0...0.9)
+                }
             }
-            if display.edrPotential > 1 {
+            if feature.supportsProfileXDR(display) {
                 Toggle("Override XDR", isOn: optionalEnabled(\.xdrEnabled, initial: false))
                 if override.xdrEnabled != nil {
                     Toggle("Enable XDR boost", isOn: Binding(get: { override.xdrEnabled ?? false }, set: { value in update { $0.xdrEnabled = value } }))
@@ -202,7 +205,13 @@ private struct ProfileDisplayEditor: View {
         feature.profiles[index].overrides = overrides
     }
     private func optionalEnabled(_ key: WritableKeyPath<ProfileDisplayOverride, Bool?>, initial: Bool) -> Binding<Bool> {
-        Binding(get: { override[keyPath: key] != nil }, set: { value in update { $0[keyPath: key] = value ? initial : nil } })
+        Binding(get: { override[keyPath: key] != nil }, set: { value in
+            update {
+                $0[keyPath: key] = value ? initial : nil
+                if !value, key == \.extraDimEnabled { $0.extraDim = nil }
+                if !value, key == \.xdrEnabled { $0.xdrBoost = nil }
+            }
+        })
     }
     private func control(_ title: String, key: WritableKeyPath<ProfileDisplayOverride, Double?>, initial: Double, range: ClosedRange<Double>) -> some View {
         VStack(alignment: .leading, spacing: 2) {

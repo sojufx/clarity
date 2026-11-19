@@ -37,6 +37,10 @@ final class ClarityCommandExecutor {
         func failure(_ error: Error) { completion(ClarityReply(error: error.localizedDescription)) }
         do {
             try command.validate()
+            // DisplayManager coalesces WindowServer events for 300 ms. Scripts
+            // often read immediately after a write; refresh without broadcasting
+            // a reconfiguration so they see the actual current topology/mode.
+            context.displays.refresh()
             switch command.action {
             case .list: success(context.displays.displays.map(snapshot)); return
             case .preset, .profiles:
@@ -90,12 +94,19 @@ final class ClarityCommandExecutor {
                 let control: DDCControl = command.action == .contrast ? .contrast : command.action == .volume ? .volume : command.action == .mute ? .mute : .brightness
                 if command.action == .dim {
                     guard display.nsScreen != nil, CGDisplayMirrorsDisplay(display.id) == 0 else { throw CommandError("Software dimming unavailable on this display") }
-                    guard state.hasHardwareBrightness else { throw CommandError("Use brightness for software-only displays") }
+                    let currentDim = state.hasHardwareBrightness ? (state.allowExtraDim ? state.extraDim : 0) : (1 - state.softwareBrightness) * 0.9
                     if let value = command.value {
-                        let dim = try percent(value, current: state.extraDim, maximum: 90)
-                        feature.enableExtraDim(dim > 0, state: state); feature.setExtraDim(dim, state: state)
+                        let dim = try percent(value, current: currentDim, maximum: 90)
+                        if state.hasHardwareBrightness {
+                            feature.setExtraDim(dim, state: state); feature.enableExtraDim(dim > 0, state: state)
+                        } else {
+                            // The software-only brightness route maps its full
+                            // slider range to an overlay opacity of 0...90%.
+                            feature.setBrightness(1 - dim / 0.9, state: state)
+                        }
                     }
-                    success(["display": display.persistentKey, "dim": state.allowExtraDim ? state.extraDim * 100 : 0]); return
+                    let applied = state.hasHardwareBrightness ? (state.allowExtraDim ? state.extraDim : 0) : (1 - state.softwareBrightness) * 0.9
+                    success(["display": display.persistentKey, "dim": applied * 100]); return
                 }
                 if command.action != .brightness && state.controls[control] == nil { throw CommandError("\(control.label) is unsupported or read-only: \(state.vcpStatus[control] ?? "no capability")") }
                 let current = command.action == .brightness ? (state.hasHardwareBrightness ? state.brightness : state.softwareBrightness) : command.action == .contrast ? state.contrast : state.volume
