@@ -54,6 +54,11 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
     private var rollback: (() -> Void)?
     private var commit: (() -> Void)?
     private var changeToken: UUID?
+    private var presetToken: UUID?
+    private var presetModes: [String: String] = [:]
+    private var presetRecoveryKeys = Set<String>()
+    private var undoingPreset = false
+    @Published fileprivate var confirmationTitle = "Keep this resolution? Reverting in 15s"
     private var running = false
     private var sleepObserver: AnyCancellable?
 
@@ -143,7 +148,18 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
             revert()
             message = "The display disconnected. This mode has been blocked; the previous resolution will be restored when it reconnects."
         }
-        if pendingDisplayKey == nil { restorePending() }
+        if presetToken != nil && !undoingPreset {
+            let missing = presetModes.filter { key, _ in !context.displays.displays.contains { $0.persistentKey == key } }
+            if !missing.isEmpty {
+                for (key, mode) in missing {
+                    if !(failedModes[key] ?? []).contains(mode) { failedModes[key, default: []].append(mode) }
+                }
+                UserDefaults.standard.set(failedModes, forKey: "resolution.failedModes")
+                revert()
+                message = "A display disconnected. The requested mode was blocked and the preset is being restored."
+            }
+        }
+        if pendingDisplayKey == nil && presetToken == nil { restorePending() }
     }
 
     fileprivate func selectable(_ mode: ResolutionMode, display: DisplayInfo) -> Bool {
@@ -244,8 +260,131 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
                 return
             }
             self.message = nil
+            self.confirmationTitle = "Keep this resolution? Reverting in 15s"
             self.showConfirmation(display: display)
         }
+    }
+
+    /// Presets reserve this same confirmation/rollback slot before creating virtual
+    /// screens. Their durable journal owns the outer topology and control rollback.
+    struct ModeRequest {
+        let display: DisplayInfo
+        let width: Int
+        let height: Int
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let refresh: Double
+    }
+
+    var configurationChangePending: Bool { rollback != nil || presetToken != nil || !recoveries.isEmpty || !restoring.isEmpty }
+
+    func beginPresetChange(undo: @escaping (@escaping (Bool) -> Void) -> Void,
+                           completion: @escaping (Bool) -> Void) -> UUID? {
+        precondition(Thread.isMainThread)
+        guard running, !configurationChangePending else { return nil }
+        let token = UUID()
+        presetToken = token
+        changeToken = token
+        rollback = { [weak self] in
+            guard let self else { return }
+            self.undoingPreset = true
+            undo { [weak self] restored in
+                guard let self else { return }
+                // A disappearing virtual source cannot be recovered independently
+                // of its physical link; the Presets journal restores that link.
+                if restored {
+                    for key in self.presetRecoveryKeys { self.recoveries.removeValue(forKey: key) }
+                }
+                self.presetRecoveryKeys.removeAll()
+                self.presetModes.removeAll()
+                self.presetToken = nil
+                self.undoingPreset = false
+                self.persistRecoveries()
+                self.restorePending()
+                completion(false)
+            }
+        }
+        commit = { [weak self] in
+            guard let self else { return }
+            for key in self.presetRecoveryKeys { self.recoveries.removeValue(forKey: key) }
+            self.presetRecoveryKeys.removeAll()
+            self.presetModes.removeAll()
+            self.presetToken = nil
+            self.persistRecoveries()
+            completion(true)
+        }
+        // Recovery is armed before the first virtual/mirror/mode transaction.
+        armPresetTimer(30)
+        return token
+    }
+
+    func presetChangeIsActive(_ token: UUID) -> Bool { presetToken == token && !undoingPreset && rollback != nil }
+
+    /// Every member is resolved through the menu's safety filter and quarantine.
+    /// No private fallback is introduced for public physical display modes.
+    func applyModes(_ requests: [ModeRequest], token: UUID?, restoringPreset: Bool = false,
+                    completion: @escaping (CGError) -> Void) {
+        precondition(Thread.isMainThread)
+        guard running || restoringPreset else { completion(.cannotComplete); return }
+        guard restoringPreset || (token != nil && token == presetToken && !undoingPreset) else { completion(.cannotComplete); return }
+        refresh()
+        var selected: [(DisplayInfo, ResolutionMode)] = []
+        for request in requests {
+            let display = request.display
+            guard DisplayConfiguration.isOnline(display.id), CGDisplayMirrorsDisplay(display.id) == 0,
+                  let mode = modes[display.id]?.first(where: {
+                      $0.width == request.width && $0.height == request.height &&
+                      $0.pixelWidth == request.pixelWidth && $0.pixelHeight == request.pixelHeight &&
+                      abs($0.refresh - request.refresh) < 0.1 && selectable($0, display: display)
+                  }), let previous = CGDisplayCopyDisplayMode(display.id) else {
+                message = "A saved resolution is unavailable, unsafe, or quarantined."
+                completion(.illegalArgument); return
+            }
+            if previous.width == mode.width && previous.height == mode.height && previous.pixelWidth == mode.pixelWidth &&
+                previous.pixelHeight == mode.pixelHeight && abs(previous.refreshRate - mode.refresh) < 0.1 { continue }
+            if !restoringPreset {
+                let key = display.persistentKey
+                let previousID = "\(previous.width)x\(previous.height)-\(previous.pixelWidth)x\(previous.pixelHeight)-\(Int((previous.refreshRate * 100).rounded()))"
+                recoveries[key] = Recovery(modeID: previousID, x: Int32(display.bounds.minX), y: Int32(display.bounds.minY))
+                presetRecoveryKeys.insert(key)
+                presetModes[key] = mode.id
+            }
+            selected.append((display, mode))
+        }
+        persistRecoveries()
+        let allowPrivate = showUnsafe
+        DisplayConfiguration.perform({
+            for (display, mode) in selected {
+                guard DisplayConfiguration.isOnline(display.id) else { return .invalidConnection }
+                let index = display.isBuiltin || display.isVirtual || (allowPrivate && mode.publicMode == nil) ? mode.privateIndex : nil
+                let result = Self.apply(display.id, publicMode: mode.publicMode, privateIndex: index)
+                if result != .success { return result }
+            }
+            return .success
+        }, completion: completion)
+    }
+
+    func finishPresetChange(_ token: UUID, changed: Bool) {
+        guard presetChangeIsActive(token) else { return }
+        if changed {
+            confirmationTitle = "Keep this display preset? Reverting in 15s"
+            armPresetTimer(15)
+            if let display = context?.displays.displays.first(where: { $0.isBuiltin }) ?? context?.displays.displays.first {
+                showConfirmation(display: display)
+                panel?.title = "Confirm Display Preset"
+            } else { revert() }
+        } else { keep() }
+    }
+
+    func cancelPresetChange(_ token: UUID) {
+        if presetToken == token && !undoingPreset { revert() }
+    }
+
+    private func armPresetTimer(_ seconds: Double) {
+        timer?.invalidate()
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in self?.revert() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     private static func apply(_ display: CGDirectDisplayID, publicMode: CGDisplayMode?, privateIndex: Int32?, permanently: Bool = false, origin: CGPoint? = nil) -> CGError {
@@ -345,7 +484,7 @@ private struct ConfirmationView: View {
     @ObservedObject var feature: ResolutionFeature
     var body: some View {
         VStack(spacing: 12) {
-            Text("Keep this resolution? Reverting in 15s")
+            Text(feature.confirmationTitle)
             HStack { Button("Revert") { feature.revert() }; Button("Keep") { feature.keep() }.keyboardShortcut(.defaultAction) }
         }.padding()
     }

@@ -13,6 +13,13 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>app.clarity.display.automation</string>
+        <key>CFBundleURLSchemes</key><array><string>clarity</string></array>
+    </dict></array>
+    <key>NSAppleScriptEnabled</key><true/>
+    <key>OSAScriptingDefinition</key><string>Clarity.sdef</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

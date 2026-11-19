@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Clarity Terminology">
+  <suite name="Clarity Suite" code="Clry" description="Control displays through Clarity's shared command layer.">
+    <command name="run clarity command" code="ClryRunC" description="Execute a clarity CLI command without a shell. Returns JSON; resolution uses Keep/Revert unless --no-confirm is explicitly supplied.">
+      <cocoa class="ClarityRunCommand"/>
+      <direct-parameter type="text" description="Command, e.g. brightness 50 --display HP, or preset apply Desk."/>
+      <result type="text" description="JSON result. Unsupported commands report an AppleScript error."/>
+    </command>
+  </suite>
+</dictionary>

@@ -34,6 +34,8 @@ MACDISPLAY_APP_PATH="$APP" MACDISPLAY_VERSION="$VERSION" \
   MACDISPLAY_BUILD_VERSION="$BUILD_VERSION" MACDISPLAY_UNIVERSAL="$UNIVERSAL" \
   Scripts/build-app.sh release .build-pkg
 
+[[ -x "$APP/Contents/MacOS/clarity-cli" ]] || { echo "Bundled CLI missing" >&2; exit 1; }
+
 ZIP="dist/Clarity-$VERSION.zip"
 DMG="dist/Clarity-$VERSION.dmg"
 if [[ -n "${DEVELOPER_ID:-}" && -n "${NOTARY_PROFILE:-}" ]]; then

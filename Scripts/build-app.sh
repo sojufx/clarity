@@ -14,6 +14,8 @@ APP="${MACDISPLAY_APP_PATH:-build/Clarity.app}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Clarity"
+cp "$(dirname "$BIN")/clarity-cli" "$APP/Contents/MacOS/clarity-cli"
+cp Resources/Clarity.sdef "$APP/Contents/Resources/"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Branding/AppIcon.icns Branding/MenuBarIcon.pdf "$APP/Contents/Resources/"
 if [[ -n "${MACDISPLAY_VERSION:-}" ]]; then
