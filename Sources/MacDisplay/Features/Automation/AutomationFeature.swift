@@ -33,6 +33,7 @@ final class AutomationFeature: NSObject, ObservableObject, DisplayFeature {
     func stop() {
         stopping = true
         server?.stop(); server = nil
+        executor = nil
         NSAppleEventManager.shared().removeEventHandler(forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
         Self.current = nil
     }

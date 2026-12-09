@@ -75,6 +75,15 @@ public struct ClarityCommand: Codable {
         case .virtual:
             guard ["create", "remove", "list"].contains(verb ?? ""), (verb == "remove" ? value != nil : value == nil) else { throw CommandError("Use virtual list|create --name NAME --width W --height H|remove UUID") }
             guard verb == "create" || options.isEmpty else { throw CommandError("Virtual-screen options require create") }
+            if let value, UUID(uuidString: value) == nil { throw CommandError("Expected a virtual-screen UUID") }
+            for axis in ["width", "height"] {
+                if let raw = options[axis] {
+                    guard let dimension = Int(raw), (400...16384).contains(dimension), dimension.isMultiple(of: 2) else {
+                        throw CommandError("Virtual-screen \(axis) must be an even number from 400 to 16384")
+                    }
+                }
+            }
+            try validateRefresh(minimum: 1)
         case .pip, .stream:
             guard ["start", "stop"].contains(verb ?? ""), value == nil else { throw CommandError("Use \(action.rawValue) start|stop") }
             if action == .stream && verb == "start" && options["destination"] == nil { throw CommandError("Stream requires --destination DISPLAY") }
@@ -82,14 +91,40 @@ public struct ClarityCommand: Codable {
         case .resolution:
             let dimensions = value?.split(separator: "x", omittingEmptySubsequences: false) ?? []
             guard verb == nil, dimensions.count == 2, dimensions.allSatisfy({ Int($0).map { $0 > 0 } ?? false }) else { throw CommandError("Use resolution WIDTHxHEIGHT [--hidpi] [--refresh HZ] [--no-confirm]") }
+            try validateRefresh(minimum: 0)
         default:
             guard verb == nil || verb == "get" || verb == "set", !(verb == "get" && value != nil), !(verb == "set" && value == nil) else { throw CommandError("Use \(action.rawValue) [get|set VALUE]") }
             if [.hidpi, .profiles].contains(action) && value == nil { throw CommandError("Use \(action.rawValue) on|off") }
+            guard let value else { return }
+            switch action {
+            case .mute, .hidpi, .profiles:
+                guard ["on", "off", "true", "false", "1", "0"].contains(value.lowercased()) else { throw CommandError("Expected on or off") }
+            case .brightness, .contrast, .volume, .dim:
+                let maximum = action == .dim ? 90.0 : 100.0
+                guard let amount = Double(value), amount.isFinite else { throw CommandError("Expected a finite number") }
+                guard value.hasPrefix("+") || value.hasPrefix("-") || (0...maximum).contains(amount) else {
+                    throw CommandError("Value must be 0...\(Int(maximum))")
+                }
+            case .xdr:
+                guard ["on", "off"].contains(value.lowercased()) || (Double(value).map { $0.isFinite && $0 >= 1 } ?? false) else {
+                    throw CommandError("Expected on, off, or a finite XDR level of at least 1")
+                }
+            default: break
+            }
+        }
+    }
+
+    private func validateRefresh(minimum: Int) throws {
+        if let raw = options["refresh"] {
+            guard let refresh = Double(raw), (Double(minimum)...1000).contains(refresh), refresh.isFinite else {
+                throw CommandError("Refresh rate must be \(minimum)...1000 Hz")
+            }
         }
     }
 
     public static let help = """
     Usage: clarity COMMAND [--display SELECTOR] [--json]
+      --version                       Print the CLI version without launching Clarity
       list                            Online displays and capabilities
       brightness [get|set] [0...100|+STEP|-STEP]
       contrast [get|set] [0...100|+STEP|-STEP]

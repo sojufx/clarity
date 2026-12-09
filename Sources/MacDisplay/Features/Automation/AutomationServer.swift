@@ -37,7 +37,7 @@ final class AutomationServer {
                 guard result == 0 else { throw AutomationSocket.systemError("bind") }
                 bound = true
                 guard chmod(AutomationSocket.path, 0o600) == 0, listen(fd, 8) == 0 else { throw AutomationSocket.systemError("listen") }
-                _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+                guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw AutomationSocket.systemError("fcntl") }
                 let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
                 source.setEventHandler { [weak self] in
                     guard let self else { return }

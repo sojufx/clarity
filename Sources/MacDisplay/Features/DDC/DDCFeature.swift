@@ -8,6 +8,7 @@ final class DDCDisplayState: ObservableObject, Identifiable {
     var display: DisplayInfo
     @Published var controls: [DDCControl: DDCReading] = [:]
     @Published var vcpStatus: [DDCControl: String] = [:]
+    var writeTokens: [DDCControl: UUID] = [:]
     @Published var nativeBrightness = false
     @Published var brightness: Double = 1
     @Published var contrast: Double = 0.5
@@ -157,6 +158,7 @@ final class DDCFeature: ObservableObject, DisplayFeature {
             }
             state.display = display; state.probing = true; state.error = nil
             state.controls = [:]
+            state.writeTokens.removeAll()
             state.nativeBrightness = false
             state.vcpStatus = Dictionary(uniqueKeysWithValues: DDCControl.allCases.map { ($0, display.supportsDDC ? "Probing" : "Not routed for \(display.displayClass.rawValue)") })
             if !display.isVirtual {
@@ -250,13 +252,19 @@ final class DDCFeature: ObservableObject, DisplayFeature {
         guard state.controls[.mute] != nil else { return }
         state.muted = muted; state.error = nil
         // MCCS audio mute uses 1 = mute, 2 = unmute (not a continuous range).
-        transport.set(.mute, value: muted ? 1 : 2, display: state.id)
+        submitWrite(.mute, value: muted ? 1 : 2, state: state)
         defaults.set(muted, forKey: state.preferenceKey + ".muted")
     }
 
     private func write(_ control: DDCControl, fraction: Double, state: DDCDisplayState) {
         guard let capability = state.controls[control] else { return }
-        transport.set(control, value: UInt16((Double(capability.maximum) * fraction).rounded()), display: state.id)
+        submitWrite(control, value: UInt16((Double(capability.maximum) * fraction).rounded()), state: state)
+    }
+
+    private func submitWrite(_ control: DDCControl, value: UInt16, state: DDCDisplayState) {
+        state.writeTokens[control] = UUID()
+        state.vcpStatus[control] = "Write pending"
+        transport.set(control, value: value, display: state.id)
     }
 
     func setExtraDim(_ value: Double, state: DDCDisplayState) {

@@ -26,8 +26,8 @@ final class DisplayManager: ObservableObject {
     }
 
     init() {
-        refresh()
         CGDisplayRegisterReconfigurationCallback(callback, Unmanaged.passUnretained(self).toOpaque())
+        if !refresh() { scheduleRefresh() }
     }
 
     deinit {
@@ -40,23 +40,27 @@ final class DisplayManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
             self.pendingRefresh = false
-            self.refresh()
-            self.didReconfigure.send()
+            if self.refresh() { self.didReconfigure.send() }
+            else { self.scheduleRefresh() }
         }
     }
 
-    func refresh() {
+    @discardableResult
+    func refresh() -> Bool {
         var count: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &count)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetOnlineDisplayList(count, &ids, &count)
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success else { return false }
+        let capacity = count + 1
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(capacity))
+        guard CGGetOnlineDisplayList(capacity, &ids, &count) == .success, count < capacity else { return false }
+        let online = ids.prefix(Int(count))
+        guard !online.contains(kCGNullDirectDisplay), Set(online).count == online.count else { return false }
 
-        let screensByID = Dictionary(uniqueKeysWithValues: NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, NSScreen)? in
+        let screensByID = Dictionary(NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, NSScreen)? in
             guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return (n.uint32Value, screen)
-        })
+        }, uniquingKeysWith: { first, _ in first })
 
-        var new = ids.prefix(Int(count)).map { id -> DisplayInfo in
+        var new = online.map { id -> DisplayInfo in
             let mode = CGDisplayCopyDisplayMode(id)
             let metadata = MDDisplayMetadata(id) ?? [:]
             let productNames = metadata["DisplayProductName"] as? [String: String] ?? [:]
@@ -102,6 +106,7 @@ final class DisplayManager: ObservableObject {
         UserDefaults.standard.set(Array(portBoundBases).sorted(), forKey: "display.portBoundIdentities")
         UserDefaults.standard.set(Array(collisionBases).sorted(), forKey: "display.identityCollisions")
         if new != displays { displays = new }
+        return true
     }
 
     func display(_ id: CGDirectDisplayID) -> DisplayInfo? { displays.first { $0.id == id } }

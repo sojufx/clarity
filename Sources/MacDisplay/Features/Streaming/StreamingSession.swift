@@ -55,12 +55,14 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
         self.fps = fps; showsCursor = cursor; alwaysOnTop = onTop
         self.defaults = defaults
         super.init()
-        let aspect = source.bounds.width / max(1, source.bounds.height)
+        let sourceSize = source.bounds.size
+        let aspect = sourceSize.width.isFinite && sourceSize.height.isFinite && sourceSize.width > 0 && sourceSize.height > 0
+            ? sourceSize.width / sourceSize.height : 16.0 / 9.0
         let rect = destination?.nsScreen?.frame ?? NSRect(x: 100, y: 100, width: 560, height: 560 / aspect)
         let style: NSWindow.StyleMask = destination == nil ? [.titled, .closable, .miniaturizable, .resizable] : [.borderless]
         window = StreamingWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.title = destination == nil ? "\(source.name) — Picture in Picture" : "\(source.name) → \(destination!.name)"
+        window.title = destination.map { "\(source.name) → \($0.name)" } ?? "\(source.name) — Picture in Picture"
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.isMovableByWindowBackground = destination == nil
         window.backgroundColor = .black
@@ -182,7 +184,8 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
         guard !closed, target == revision else { return }
         onPermissionResult?(true)
         logger.debug("Session content access: CGPreflight=\(CGPreflightScreenCaptureAccess()); ScreenCaptureKit=success")
-        guard let display = content.displays.first(where: { $0.displayID == source.id }) else {
+        guard let display = content.displays.first(where: { $0.displayID == source.id }),
+              display.width > 0, display.height > 0, source.pixelWidth > 0, source.pixelHeight > 0 else {
             throw NSError(domain: "ClarityStreaming", code: 1, userInfo: [NSLocalizedDescriptionKey: "The source display is unavailable. Reopen capture after reconnecting it."])
         }
         let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
@@ -234,14 +237,20 @@ final class StreamingSession: NSObject, ObservableObject, Identifiable, NSWindow
         }
         let newStream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try newStream.addStreamOutput(frameOutput, type: .screen, sampleHandlerQueue: captureQueue)
-        stream = newStream; output = frameOutput
-        try await newStream.startCapture()
+        output = frameOutput
+        do { try await newStream.startCapture() }
+        catch {
+            frameOutput.invalidate()
+            output = nil
+            throw error
+        }
         guard !closed, target == revision else {
             frameOutput.invalidate()
             try? await newStream.stopCapture()
-            if stream === newStream { stream = nil; output = nil }
+            output = nil
             return
         }
+        stream = newStream
     }
 
     private func armWatchdog() {

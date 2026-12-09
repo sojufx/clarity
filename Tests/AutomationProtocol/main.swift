@@ -32,7 +32,10 @@ for args in [
     ["resolution", "1x-2"], ["resolution", "aXb"], ["resolution", "999999999999999999999x900"],
     ["preset", "save", ""], ["preset", "apply"], ["pip", "start", "junk"],
     ["stream", "start"], ["stream", "stop", "--destination", "main"], ["virtual", "list", "--width", "1920"],
-    ["hidpi"], ["profiles"], ["brightness", String(repeating: "1", count: 513)]
+    ["hidpi"], ["profiles"], ["brightness", String(repeating: "1", count: 513)],
+    ["brightness", "nan"], ["contrast", "101"], ["dim", "91"], ["mute", "maybe"], ["xdr", "0.5"],
+    ["resolution", "1440x900", "--refresh", "inf"], ["virtual", "create", "--width", "401"],
+    ["virtual", "create", "--refresh", "0"], ["virtual", "remove", "not-a-uuid"]
 ] { rejects("arguments \(args)") { _ = try ClarityCommand.parse(args) } }
 rejects("forged IPC verb") { try ClarityCommand(action: .list, verb: "set").validate() }
 rejects("forged IPC no-confirm") { try ClarityCommand(action: .resolution, value: "1440x900", options: ["no-confirm": "false"]).validate() }

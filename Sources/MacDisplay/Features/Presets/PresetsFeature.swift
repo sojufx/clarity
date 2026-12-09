@@ -182,21 +182,23 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     }
 
     func snapshot() -> [PresetDisplay] {
-        guard let context else { return [] }
-        context.displays.refresh()
+        guard let context, context.displays.refresh() else { return [] }
         let all = context.displays.displays
         let ddc = context.feature(DDCFeature.self)
         let xdr = context.feature(XDRFeature.self)
         let virtual = context.feature(VirtualDisplayFeature.self)
-        return all.filter { presetEligible($0) }.map { display in
+        return all.filter { presetEligible($0) }.compactMap { display in
             let state = ddc?.states[display.id]
             let source = virtual?.presetSource(for: display) ?? display.id
             let bounds = CGDisplayBounds(source)
             let mode = CGDisplayCopyDisplayMode(source)
+            guard bounds.minX.isFinite, bounds.minY.isFinite,
+                  let width = mode?.width ?? Int(exactly: bounds.width.rounded(.towardZero)), width > 0,
+                  let height = mode?.height ?? Int(exactly: bounds.height.rounded(.towardZero)), height > 0 else { return nil }
             let mirrorID = CGDisplayMirrorsDisplay(display.id)
             return PresetDisplay(key: display.persistentKey, name: display.name, x: bounds.minX,
-                y: bounds.minY, main: CGDisplayIsMain(source) != 0, width: mode?.width ?? Int(bounds.width),
-                height: mode?.height ?? Int(bounds.height), pixelWidth: mode?.pixelWidth ?? CGDisplayPixelsWide(source),
+                y: bounds.minY, main: CGDisplayIsMain(source) != 0, width: width,
+                height: height, pixelWidth: mode?.pixelWidth ?? CGDisplayPixelsWide(source),
                 pixelHeight: mode?.pixelHeight ?? CGDisplayPixelsHigh(source), refresh: mode?.refreshRate ?? display.refreshRate,
                 mirrorKey: all.first(where: { $0.id == mirrorID && presetEligible($0) })?.persistentKey,
                 virtualHiDPI: virtual?.isEnabled(for: display) ?? false,
@@ -223,7 +225,7 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
             guard let current = now.first(where: { $0.key == setting.key }) else { return false }
             return current.x != setting.x || current.y != setting.y || current.main != setting.main ||
                 current.width != setting.width || current.height != setting.height || current.pixelWidth != setting.pixelWidth ||
-                current.pixelHeight != setting.pixelHeight || abs(current.refresh - setting.refresh) >= 0.1 ||
+                current.pixelHeight != setting.pixelHeight || (current.refresh * 100).rounded() != (setting.refresh * 100).rounded() ||
                 current.mirrorKey != setting.mirrorKey || current.virtualHiDPI != setting.virtualHiDPI
         }
     }
@@ -242,6 +244,10 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
         }
         guard let resolution = context.feature(ResolutionFeature.self) else { message = "Resolution feature unavailable."; completion(false); return false }
         let saved = PresetRecovery(displays: snapshot(), virtualConfigurations: context.feature(VirtualDisplayFeature.self)?.configurations ?? [])
+        let savedKeys = Set(saved.displays.map(\.key))
+        guard present.allSatisfy({ savedKeys.contains($0.key) }) else {
+            message = "Could not capture a recovery layout. Wait for the displays to settle and try again."; completion(false); return false
+        }
         guard let token = resolution.beginPresetChange(undo: { [weak self] done in
             guard let self else { done(false); return }
             self.generation = UUID() // Invalidate delayed stages of the forward apply.
@@ -499,7 +505,7 @@ final class PresetsFeature: ObservableObject, DisplayFeature {
     }
 
     private func settledDisplays() {
-        guard !applying, !recovering else { return }
+        guard started, !applying, !recovering else { return }
         if let recovery {
             generation = UUID()
             restore(recovery) { _ in }

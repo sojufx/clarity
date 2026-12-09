@@ -20,8 +20,9 @@ extension ResolutionFeature {
             let safeTiming = native.isEmpty ? (mode.pixelWidth == previous.pixelWidth && mode.pixelHeight == previous.pixelHeight) : native.contains { $0.pixelWidth == mode.pixelWidth && $0.pixelHeight == mode.pixelHeight }
             let externalSafe = mode.ioFlags & UInt32(kDisplayModeSafeFlag) != 0 && mode.ioFlags & UInt32(kDisplayModeInterlacedFlag) == 0 && safeTiming
             return mode.width == width && mode.height == height && (mode.pixelWidth > mode.width || mode.pixelHeight > mode.height) == hiDPI &&
-                (refresh == nil || abs(mode.refreshRate - refresh!) < 0.1) && mode.isUsableForDesktopGUI() && (display.isBuiltin || display.isVirtual || externalSafe)
-        }.sorted { abs($0.refreshRate - previous.refreshRate) < abs($1.refreshRate - previous.refreshRate) }
+                (refresh.map { ($0 == 0) == (mode.refreshRate == 0) && abs(mode.refreshRate - $0) < 0.1 } ?? true) &&
+                mode.isUsableForDesktopGUI() && (display.isBuiltin || display.isVirtual || externalSafe)
+        }.sorted { abs($0.refreshRate - (refresh ?? previous.refreshRate)) < abs($1.refreshRate - (refresh ?? previous.refreshRate)) }
         guard let mode = matches.first else { completion(.failure(CommandError("No matching safe public mode. Unsafe and private-only modes are unavailable to automation."))); return }
         func request(_ mode: CGDisplayMode) -> ModeRequest {
             ModeRequest(display: display, width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight, refresh: mode.refreshRate)
@@ -31,7 +32,7 @@ extension ResolutionFeature {
             guard let self else { restored(false); return }
             self.applyModes([old], token: nil, restoringPreset: true) { result in restored(result == .success) }
         }, completion: { _ in }) else { completion(.failure(CommandError("A display configuration change is already pending"))); return }
-        applyModes([request(mode)], token: token) { [weak self] result in
+        applyModes([request(mode)], token: token, publicOnly: true) { [weak self] result in
             guard let self else { completion(.failure(CommandError("App stopping"))); return }
             guard self.presetChangeIsActive(token) else { completion(.failure(CommandError("Resolution change expired or was cancelled"))); return }
             guard result == .success else {

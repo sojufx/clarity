@@ -31,7 +31,7 @@ final class DDCTransport {
     private let log = Log.make("ddc")
     private let serviceProvider: () -> [MDDDCService]
     private var services: [CGDirectDisplayID: MDDDCService] = [:]
-    private var previousRoutes: [CGDirectDisplayID: UInt64] = [:]
+    private var previousRoutes: [String: UInt64] = [:]
     private struct WriteKey: Hashable { let display: CGDirectDisplayID; let control: DDCControl }
     private struct PendingWrite { let value: UInt16; let version: Int }
     private var pending: [WriteKey: PendingWrite] = [:]
@@ -107,7 +107,7 @@ final class DDCTransport {
                         (!exactSerial || $0.serialNumber == display.serialNumber)
                     }
                     guard peers.count == 1 else { continue }
-                    let preferred = matches.first { $0.registryID == previousRoutes[display.id] }
+                    let preferred = display.identityIsStable ? matches.first { $0.registryID == previousRoutes[display.persistentKey] } : nil
                     // Without a serial or a known route, identical panels are ambiguous.
                     if let service = preferred ?? (matches.count == 1 ? matches.first : nil) {
                         assignments[display.id] = service
@@ -125,7 +125,10 @@ final class DDCTransport {
                 routes[display.id] = "DDC · single unidentified connection"
             }
             services = assignments
-            previousRoutes = assignments.mapValues(\.registryID)
+            previousRoutes = Dictionary(external.compactMap { display -> (String, UInt64)? in
+                guard display.identityIsStable, let service = assignments[display.id] else { return nil }
+                return (display.persistentKey, service.registryID)
+            }, uniquingKeysWith: { first, _ in first })
             var result: [CGDirectDisplayID: DDCProbe] = [:]
             for display in external {
                 guard currentEpoch() == requestEpoch else { return }

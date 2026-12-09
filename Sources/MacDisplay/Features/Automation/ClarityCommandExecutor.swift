@@ -40,7 +40,7 @@ final class ClarityCommandExecutor {
             // DisplayManager coalesces WindowServer events for 300 ms. Scripts
             // often read immediately after a write; refresh without broadcasting
             // a reconfiguration so they see the actual current topology/mode.
-            context.displays.refresh()
+            guard context.displays.refresh() else { throw CommandError("Display topology is changing; retry shortly") }
             switch command.action {
             case .list: success(context.displays.displays.map(snapshot)); return
             case .preset, .profiles:
@@ -112,19 +112,19 @@ final class ClarityCommandExecutor {
                 let current = command.action == .brightness ? (state.hasHardwareBrightness ? state.brightness : state.softwareBrightness) : command.action == .contrast ? state.contrast : state.volume
                 if let value = command.value {
                     let native = command.action == .brightness && state.nativeBrightness
+                    let previousToken = state.writeTokens[control]
                     if control == .mute {
-                        state.vcpStatus[control] = "Automation write pending"
                         feature.setMuted(try boolean(value), state: state)
                     } else {
                         let fraction = try percent(value, current: current)
-                        if !native && state.controls[control] != nil { state.vcpStatus[control] = "Automation write pending" }
                         if control == .brightness { feature.setBrightness(fraction, state: state) }
                         else { feature.setControl(control, fraction: fraction, state: state) }
                     }
                     if let error = state.error { throw CommandError(error) }
                     if !native && state.controls[control] != nil {
+                        guard let token = state.writeTokens[control], token != previousToken else { throw CommandError("Display write was not queued") }
                         writing.insert(display.id)
-                        waitForWrite(state, control: control, deadline: Date().addingTimeInterval(8)) { [weak self] result in
+                        waitForWrite(state, control: control, token: token, deadline: .now() + 8) { [weak self] result in
                             self?.writing.remove(display.id)
                             switch result { case .success: success(self?.controlSnapshot(state, command.action) ?? [:]); case .failure(let error): failure(error) }
                         }
@@ -188,14 +188,15 @@ final class ClarityCommandExecutor {
     private func boolean(_ value: String?) throws -> Bool {
         switch value?.lowercased() { case "on", "true", "1": return true; case "off", "false", "0": return false; default: throw CommandError("Expected on or off") }
     }
-    private func waitForWrite(_ state: DDCDisplayState, control: DDCControl, deadline: Date, completion: @escaping (Result<Void, Error>) -> Void) {
+    private func waitForWrite(_ state: DDCDisplayState, control: DDCControl, token: UUID, deadline: DispatchTime, completion: @escaping (Result<Void, Error>) -> Void) {
         guard context.feature(DDCFeature.self)?.states[state.id] === state, !state.probing, DisplayConfiguration.isOnline(state.id) else { completion(.failure(CommandError("Display reconfigured during write"))); return }
-        if let error = state.error { completion(.failure(CommandError(error))); return }
+        guard state.writeTokens[control] == token else { completion(.failure(CommandError("Display write was superseded or cancelled"))); return }
+        if state.controls[control] == nil { completion(.failure(CommandError(state.vcpStatus[control] ?? "Display write failed"))); return }
         if state.vcpStatus[control]?.hasPrefix("Writable · verified") == true { completion(.success(())); return }
-        if Date() > deadline { completion(.failure(CommandError("Display write verification timed out"))); return }
+        if DispatchTime.now() >= deadline { completion(.failure(CommandError("Display write verification timed out"))); return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { completion(.failure(CommandError("App stopping"))); return }
-            self.waitForWrite(state, control: control, deadline: deadline, completion: completion)
+            self.waitForWrite(state, control: control, token: token, deadline: deadline, completion: completion)
         }
     }
     private func controlSnapshot(_ state: DDCDisplayState, _ action: ClarityCommand.Action) -> [String: Any] {

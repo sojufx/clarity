@@ -117,7 +117,7 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
                     pixelHeight: mode.pixelHeight, refresh: mode.refreshRate, native: mode.ioFlags & UInt32(kDisplayModeNativeFlag) != 0,
                     usable: mode.isUsableForDesktopGUI(), publicMode: mode, privateIndex: nil)
                 item.verified = verified
-                unique[item.id] = item
+                if unique[item.id]?.verified != true { unique[item.id] = item }
             }
             for index in 0..<MDPrivateModeCount(display.id) {
                 var mode = MDPrivateDisplayMode()
@@ -213,7 +213,7 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
     }
 
     fileprivate func switchMode(_ mode: ResolutionMode, display: DisplayInfo) {
-        guard running, rollback == nil, recoveries[display.persistentKey] == nil, selectable(mode, display: display),
+        guard running, !configurationChangePending, selectable(mode, display: display),
               DisplayConfiguration.isOnline(display.id),
               CGDisplayMirrorsDisplay(display.id) == kCGNullDirectDisplay else { return }
         guard let previous = CGDisplayCopyDisplayMode(display.id) else { message = "Unable to save the current mode."; return }
@@ -322,7 +322,7 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
 
     /// Every member is resolved through the menu's safety filter and quarantine.
     /// No private fallback is introduced for public physical display modes.
-    func applyModes(_ requests: [ModeRequest], token: UUID?, restoringPreset: Bool = false,
+    func applyModes(_ requests: [ModeRequest], token: UUID?, restoringPreset: Bool = false, publicOnly: Bool = false,
                     completion: @escaping (CGError) -> Void) {
         precondition(Thread.isMainThread)
         guard running || restoringPreset else { completion(.cannotComplete); return }
@@ -335,13 +335,15 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
                   let mode = modes[display.id]?.first(where: {
                       $0.width == request.width && $0.height == request.height &&
                       $0.pixelWidth == request.pixelWidth && $0.pixelHeight == request.pixelHeight &&
-                      abs($0.refresh - request.refresh) < 0.1 && selectable($0, display: display)
+                      ($0.refresh * 100).rounded() == (request.refresh * 100).rounded() &&
+                      (!publicOnly || ($0.publicMode != nil && $0.verified)) &&
+                      (restoringPreset ? $0.publicMode != nil : selectable($0, display: display))
                   }), let previous = CGDisplayCopyDisplayMode(display.id) else {
                 message = "A saved resolution is unavailable, unsafe, or quarantined."
                 completion(.illegalArgument); return
             }
             if previous.width == mode.width && previous.height == mode.height && previous.pixelWidth == mode.pixelWidth &&
-                previous.pixelHeight == mode.pixelHeight && abs(previous.refreshRate - mode.refresh) < 0.1 { continue }
+                previous.pixelHeight == mode.pixelHeight && (previous.refreshRate * 100).rounded() == (mode.refresh * 100).rounded() { continue }
             if !restoringPreset {
                 let key = display.persistentKey
                 let previousID = "\(previous.width)x\(previous.height)-\(previous.pixelWidth)x\(previous.pixelHeight)-\(Int((previous.refreshRate * 100).rounded()))"
@@ -356,7 +358,8 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
         DisplayConfiguration.perform({
             for (display, mode) in selected {
                 guard DisplayConfiguration.isOnline(display.id) else { return .invalidConnection }
-                let index = display.isBuiltin || display.isVirtual || (allowPrivate && mode.publicMode == nil) ? mode.privateIndex : nil
+                let allowFallback = !publicOnly && (display.isBuiltin || display.isVirtual || (allowPrivate && mode.publicMode == nil))
+                let index = allowFallback ? mode.privateIndex : nil
                 let result = Self.apply(display.id, publicMode: mode.publicMode, privateIndex: index)
                 if result != .success { return result }
             }
@@ -411,7 +414,7 @@ final class ResolutionFeature: ObservableObject, DisplayFeature {
             if result == .success, let target = publicMode, let actual = CGDisplayCopyDisplayMode(display),
                actual.width == target.width, actual.height == target.height,
                actual.pixelWidth == target.pixelWidth, actual.pixelHeight == target.pixelHeight,
-               abs(actual.refreshRate - target.refreshRate) < 0.1 { return .success }
+               (actual.refreshRate * 100).rounded() == (target.refreshRate * 100).rounded() { return .success }
             if privateIndex == nil { return result == .success ? .failure : result }
         }
         let result = transaction(usePrivate: true)
