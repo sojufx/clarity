@@ -8,7 +8,7 @@ An Apple Silicon Mac running macOS 14 or later.
 
 ## Install
 
-Open the DMG and drag Clarity to Applications. Local builds are not notarized, so macOS may block them. Right-click the app and choose **Open**, or use **System Settings → Privacy & Security → Open Anyway**. Alternatively, run:
+Open the DMG and drag Clarity to Applications. Local builds are not notarized, so macOS may block them. If you trust the build, right-click Clarity and choose **Open** where supported. Otherwise, try opening it normally first, then use **System Settings → Privacy & Security → Open Anyway** if macOS offers that option. Alternatively, run:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Clarity.app
@@ -44,11 +44,11 @@ macOS may additionally ask to let Clarity bypass the system private window picke
 
 ## Safety
 
-Resolution changes automatically revert after 15 seconds unless confirmed. Quitting the app restores brightness and gamma.
+Resolution changes automatically revert after 15 seconds unless confirmed. Quitting removes software dimming and restores gamma; hardware brightness and other monitor settings can remain at their last applied values.
 
 ## Automation
 
-Clarity includes `Contents/MacOS/clarity-cli` in its app bundle. In **Settings → Automation**, choose **Install command-line tool** to create `/usr/local/bin/clarity` (macOS asks for administrator access only when clicked), or install in `~/.local/bin` without administrator access and add that directory to `PATH`. Installation preserves existing files. Keep Clarity in a stable location before installing the symlink. To uninstall the CLI, remove only the symlink you installed.
+Clarity includes `Contents/MacOS/clarity-cli` in its app bundle. In **Settings → Automation**, choose **Install command-line tool** to create `/usr/local/bin/clarity` (macOS asks for administrator access only when clicked), or install in `~/.local/bin` without administrator access and add that directory to `PATH`. Installation preserves existing files. Keep Clarity in a stable location before installing the symlink. Run `clarity --version` to check the installed version without starting the app. To uninstall the CLI, remove only the symlink you installed.
 
 ```sh
 clarity --help

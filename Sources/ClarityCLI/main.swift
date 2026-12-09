@@ -11,6 +11,14 @@ func fail(_ message: String, code: Int32) -> Never {
     } else { fputs("clarity: \(message)\n", stderr) }
     exit(code)
 }
+if arguments == ["--version"] || (arguments.count == 2 && wantsJSON && arguments.contains("--version")) {
+    let version = bundledAppURL().flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String } ?? "1.0.0"
+    if wantsJSON {
+        let data = try JSONEncoder().encode(["version": version])
+        print(String(decoding: data, as: UTF8.self))
+    } else { print(version) }
+    exit(0)
+}
 if arguments.isEmpty || arguments.contains("--help") || arguments.contains("-h") {
     print(ClarityCommand.help); exit(0)
 }
